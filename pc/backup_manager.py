@@ -53,8 +53,31 @@ RESTORE_CANCELLED_PARTIAL_MSG = ("Ripristino annullato, ma alcuni file non sono 
                                  "sono nella cartella _prima_del_ripristino accanto a quella del server.")
 
 
+# {0} = quanti file, {1} = i primi nomi, {2} = cartella con le versioni di prima
+RESTORE_FAILED_MSG = ("Ripristino non riuscito: {0} file non ripristinati ({1}). Il mondo è tornato com'era prima del "
+                      "ripristino. Chiudi i programmi che usano quei file o prova con un altro backup.")
+RESTORE_FAILED_PARTIAL_MSG = ("Ripristino non riuscito: {0} file non ripristinati ({1}). Il mondo è in parte del backup e in "
+                              "parte di prima: le versioni di prima sono nella cartella {2} accanto a quella del server. "
+                              "Ripeti il ripristino prima di avviare il server.")
+RESTORE_NO_SAFETY_MSG = ("Ripristino non avviato: non si riesce a creare la cartella {0}, che serve a conservare il mondo di "
+                         "adesso. Il mondo non è stato toccato.")
+LINK_UNREACHABLE_MSG = "cartella collegata non raggiungibile"
+
+
 class RestoreSpaceError(Exception):
-    """Disco del server troppo pieno per il ripristino (controllato prima di toccare il mondo)."""
+    """Ripristino non possibile (disco del server troppo pieno, cartella di sicurezza non creabile), controllato prima di
+    toccare il mondo."""
+
+
+class RestoreFilesError(Exception):
+    """Uno o più file del backup non letti o non scritti: il mondo va rimesso com'era."""
+    def __init__(self, names: List[str], disk_full: bool = False):
+        super().__init__(", ".join(names))
+        self.names = names
+        self.disk_full = disk_full
+
+    def format(self, msg: str, folder: str = "") -> str:
+        return msg.format(len(self.names), ", ".join(self.names[:3]) + ("…" if len(self.names) > 3 else ""), folder)
 
 
 def _tree_size(path: str) -> int:
@@ -77,6 +100,71 @@ def _remove_tree(path: str):
         shutil.rmtree(path, onexc=_retry)
     else:
         shutil.rmtree(path, onerror=_retry)
+
+
+def _retry_locked(fn, tries: int = 4, delay: float = 0.25):
+    """Ripete l'operazione se il file è bloccato per un attimo (antivirus, indicizzazione di Windows)."""
+    for attempt in range(tries):
+        try:
+            return fn()
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(delay)
+
+
+def _printable(name: str) -> str:
+    """Nome di file senza i caratteri che non si possono scrivere in UTF-8 (Windows e Linux li ammettono nei nomi)."""
+    return name.encode("utf-8", "replace").decode("utf-8")
+
+
+def _is_dir_link(path: str) -> bool:
+    """Cartella che porta altrove: collegamento simbolico o giunzione di Windows (mklink /J)."""
+    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+
+
+def _is_inside(path: str, folder: str) -> bool:
+    try:
+        return os.path.commonpath([folder, path]) == folder
+    except ValueError:   # dischi diversi
+        return False
+
+
+def _walk_server(top: str, keep_dir: Callable[[str], bool], on_error: Optional[Callable[[OSError], None]] = None):
+    """Come os.walk, ma entra anche nelle cartelle collegate (mondo su un altro disco): su Linux os.walk le saltava e il
+    backup restava senza mondo, senza dirlo. Un collegamento a una cartella che contiene quella in cui si trova non si
+    segue: il giro non finirebbe mai. keep_dir(percorso relativo) = False per non entrare in una cartella."""
+    chains = {top: (os.path.normcase(os.path.realpath(top)),)}
+    for root, dirs, files in os.walk(top, followlinks=True, onerror=on_error):
+        chain = chains.pop(root)
+        keep = []
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not keep_dir(os.path.relpath(p, top)):
+                continue
+            if _is_dir_link(p):
+                real = os.path.normcase(os.path.realpath(p))
+                if any(_is_inside(c, real) for c in chain):
+                    continue
+                chains[p] = chain + (real,)
+            else:
+                chains[p] = chain[:-1] + (os.path.join(chain[-1], os.path.normcase(d)),)
+            keep.append(d)
+        dirs[:] = keep
+        yield root, dirs, files
+
+
+def _remove_empty_dirs(path: str):
+    """Toglie le cartelle vuote dentro path e path stessa; quelle con dei file e i collegamenti restano."""
+    if _is_dir_link(path) or not os.path.isdir(path):
+        return
+    try:
+        for name in os.listdir(path):
+            _remove_empty_dirs(os.path.join(path, name))
+        os.rmdir(path)
+    except OSError:
+        pass
+
 
 BACKUP_INFO_NAME = "__backup_info.json"
 BACKUP_IGNORED_DIRS = {"backups", ".git", "crash-reports", ".cache"}
@@ -210,16 +298,19 @@ class BackupManager:
 
     def belongs_to_current(self, meta: Dict[str, Any]) -> Optional[bool]:
         """True se il backup è del server attivo, False se è di un altro, None se non si sa (backup vecchio)."""
-        ident = self.server_identity()
+        return self._belongs(meta, self.server_identity())
+
+    @staticmethod
+    def _belongs(meta: Dict[str, Any], ident: Dict[str, Any]) -> Optional[bool]:
         known = False
         if meta.get("server_id") and ident["server_id"]:
             known = True
             if meta["server_id"] == ident["server_id"]:
                 return True
-        if meta.get("server_dir") and self.server_dir:
+        if meta.get("server_dir") and ident["server_dir"]:
             # Stessa cartella = stessi file, anche se il server è stato tolto e aggiunto di nuovo (id nuovo)
             known = True
-            if _norm_dir(meta["server_dir"]) == _norm_dir(self.server_dir):
+            if _norm_dir(meta["server_dir"]) == _norm_dir(ident["server_dir"]):
                 return True
         return False if known else None
 
@@ -232,12 +323,36 @@ class BackupManager:
         ident = self.server_identity()
         name = f"Backup_{_slug(ident['server_name'])}.zip"
         path = os.path.join(self.desktop_dir, name)
-        if name.lower() == LEGACY_BACKUP_FILENAME.lower() or (
-                os.path.isfile(path) and self.belongs_to_current(self._cached_info(path)) is not True):
-            import hashlib
-            code = hashlib.sha1((ident["server_id"] or _norm_dir(self.server_dir)).encode("utf-8")).hexdigest()[:6]
-            name = f"Backup_{_slug(ident['server_name'])}_{code}.zip"
+        if name.lower() == LEGACY_BACKUP_FILENAME.lower() or self._name_taken(path, ident):
+            name = self._name_with_code(name, ident)
         return name
+
+    def _name_taken(self, path: str, ident: Dict[str, Any]) -> bool:
+        """True se quel nome sul Desktop è di un altro server. Contano anche le copie con la data: se dell'altro server
+        restavano solo quelle, il nome sembrava libero e la rotazione le cancellava."""
+        if os.path.isfile(path):
+            return self._belongs(self._cached_info(path), ident) is not True
+        owners = [self._belongs(self._cached_info(p), ident) for p in self.old_copies(path)]
+        return False in owners and True not in owners
+
+    @staticmethod
+    def _name_with_code(name: str, ident: Dict[str, Any]) -> str:
+        import hashlib
+        code = hashlib.sha1((ident["server_id"] or _norm_dir(ident["server_dir"])).encode("utf-8")).hexdigest()[:6]
+        return f"{name[:-4]}_{code}.zip"
+
+    def _job_or_current_identity(self) -> Dict[str, Any]:
+        return self._job_identity if self._job_target else self.server_identity()
+
+    def _cloud_target(self) -> str:
+        """Copia su Google Drive: stesso nome del Desktop, con il codice del server se là quel nome è di un altro server
+        (es. il suo backup sul Desktop non c'è più): prima la sua copia veniva sovrascritta."""
+        name = os.path.basename(self.target_path)
+        path = os.path.join(self.cloud_sync_dir, name)
+        ident = self._job_or_current_identity()
+        if os.path.isfile(path) and self._belongs(self._cached_info(path), ident) is False:
+            path = os.path.join(self.cloud_sync_dir, self._name_with_code(name, ident))
+        return path
 
     @property
     def target_path(self) -> str:
@@ -254,29 +369,58 @@ class BackupManager:
             return []
         return [os.path.join(folder, f) for f in sorted(found, reverse=True)]
 
-    @classmethod
-    def _keep_previous(cls, target: str):
-        """Prima di mettere al suo posto il backup nuovo, quello vecchio prende la sua data nel nome; delle copie
-        vecchie si tengono le KEEP_OLD_BACKUPS più recenti."""
-        if os.path.isfile(target):
-            stamp = datetime.fromtimestamp(os.path.getmtime(target)).strftime("%Y-%m-%d_%H%M%S")
-            os.replace(target, f"{target[:-4]}_{stamp}.zip")
-        for old in cls.old_copies(target)[KEEP_OLD_BACKUPS:]:
+    def _own_old_copies(self, target: str) -> List[str]:
+        """Copie precedenti di questo server: solo queste si possono togliere (un altro server può avere lo stesso nome)."""
+        ident = self._job_or_current_identity()
+        return [p for p in self.old_copies(target) if self._belongs(self._cached_info(p), ident) is True]
+
+    def _put_in_place(self, tmp: str, target: str) -> str:
+        """Mette al suo posto il backup appena finito e restituisce dov'è. Quello di prima prende la sua data nel nome;
+        delle copie vecchie si tengono le KEEP_OLD_BACKUPS più recenti."""
+        for attempt in range(6):
+            try:
+                if os.path.isfile(target):
+                    stamp = datetime.fromtimestamp(os.path.getmtime(target)).strftime("%Y-%m-%d_%H%M%S")
+                    os.replace(target, f"{target[:-4]}_{stamp}.zip")
+                os.replace(tmp, target)
+                break
+            except OSError as e:
+                print(f"[Backup] {os.path.basename(target)} non sostituito: {e}")
+                if attempt < 5:
+                    time.sleep(0.5)
+        else:
+            # Backup di prima aperto da un altro programma (es. il telefono lo sta scaricando): quello nuovo, già
+            # completo, si salva con la sua data. Prima si buttava via
+            when = time.time()
+            while True:
+                dated = f"{target[:-4]}_{datetime.fromtimestamp(when).strftime('%Y-%m-%d_%H%M%S')}.zip"
+                if not os.path.lexists(dated):
+                    break
+                when += 1
+            os.replace(tmp, dated)
+            return dated
+        for old in self._own_old_copies(target)[KEEP_OLD_BACKUPS:]:
             try:
                 os.remove(old)
             except OSError:
                 pass
+        return target
 
     def _make_room(self, needed_bytes: int):
         """Spazio sul Desktop per il backup nuovo: si tolgono le copie vecchie, dalla più vecchia. L'ultimo backup
         resta finché quello nuovo non è completo: prima, con poco spazio, si cancellava subito e se il backup nuovo
-        non riusciva (annullato, disco pieno, PC spento) non restava nessun backup."""
+        non riusciva (annullato, disco pieno, PC spento) non restava nessun backup.
+        Se lo spazio non basterebbe nemmeno senza le copie vecchie, non se ne toglie nessuna."""
         def free():
             try:
                 return shutil.disk_usage(self.desktop_dir).free
             except OSError:
                 return None
-        for old in reversed(self.old_copies(self.target_path)):
+        copies = self._own_old_copies(self.target_path)
+        f = free()
+        if f is None or f + sum(self._size(p) for p in copies) < needed_bytes:
+            return
+        for old in reversed(copies):
             f = free()
             if f is None or f >= needed_bytes:
                 return
@@ -284,6 +428,13 @@ class BackupManager:
                 os.remove(old)
             except OSError:
                 pass
+
+    @staticmethod
+    def _size(path: str) -> int:
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
 
     def subscribe_progress(self, callback: Callable[[Dict[str, Any]], None]):
         with self.lock:
@@ -412,7 +563,8 @@ class BackupManager:
             if t and t.is_alive():
                 t.join(timeout=15)
             with self.lock:
-                if self._worker_thread is t and t is not None and t.is_alive():
+                # Un ripristino resta in corso finché il mondo non è tornato com'era, anche oltre i 15 secondi
+                if self.progress.get("operation") != "restore" and self._worker_thread is t and t is not None and t.is_alive():
                     # fallback nel caso in cui il thread non risponda
                     self.is_running = False
                     self.progress["active"] = False
@@ -456,16 +608,20 @@ class BackupManager:
 
             files_to_pack = []
             total_bytes = 0
-            for root, dirs, files in os.walk(server_dir):
+            skipped_files = []
+
+            def _unreadable(e: OSError):
+                # Cartella che non si legge: prima restava fuori dal backup senza dirlo
+                rel = os.path.relpath(e.filename or server_dir, server_dir)
+                if rel == ".":
+                    raise e
+                skipped_files.append(rel.replace('\\', '/'))
+
+            for root, _dirs, files in _walk_server(
+                    server_dir, lambda rel: not _is_excluded_from_backup(os.path.join(rel, "_"), self.exclude_lod_cache),
+                    _unreadable):
                 if self.cancel_requested:
                     raise InterruptedError("Operazione annullata dall'utente.")
-
-                # Prune ignored directories to prevent walking into huge backup or cache folders
-                dirs[:] = [
-                    d for d in dirs
-                    if d.lower() not in BACKUP_IGNORED_DIRS
-                    and not (self.exclude_lod_cache and "distanthorizons" in d.lower())
-                ]
 
                 for f in files:
                     if self.cancel_requested:
@@ -474,12 +630,18 @@ class BackupManager:
                     rel_p = os.path.relpath(full_p, server_dir)
                     if f == self.target_filename or _is_excluded_from_backup(rel_p, self.exclude_lod_cache):
                         continue
+                    if _printable(rel_p) != rel_p:
+                        # Nome con caratteri non validi: lo ZIP non lo accetta, e uno solo faceva fallire tutto il backup
+                        skipped_files.append(rel_p.replace('\\', '/'))
+                        continue
                     try:
                         sz = os.path.getsize(full_p)
                         files_to_pack.append((full_p, rel_p, sz))
                         total_bytes += sz
-                    except Exception:
-                        continue
+                    except OSError:
+                        # Anche un collegamento a un disco non raggiungibile
+                        if os.path.lexists(full_p):
+                            skipped_files.append(rel_p.replace('\\', '/'))
 
             total_mb = round(total_bytes / (1024 * 1024), 1)
             total_files = len(files_to_pack)
@@ -501,7 +663,6 @@ class BackupManager:
 
             with zipfile.ZipFile(temp_zip_path, 'w', allowZip64=True) as zf:
                 self._active_zf = zf
-                skipped_files = []
 
                 for full_p, rel_p, sz in files_to_pack:
                     if self.cancel_requested:
@@ -615,7 +776,7 @@ class BackupManager:
                         "exclude_lod_cache": bool(self.exclude_lod_cache),
                         "ignored_dirs": sorted(BACKUP_IGNORED_DIRS),
                         "skipped": sorted(skipped_files),
-                    }, ensure_ascii=False))
+                    }))
 
             self._active_zf = None
 
@@ -623,22 +784,17 @@ class BackupManager:
                 raise InterruptedError("Operazione annullata dall'utente.")
 
             # 4. Step: Atomic rename from .tmp to final Backup_<NomeServer>.zip (il precedente resta con la sua data)
-            if os.path.exists(temp_zip_path):
-                try:
-                    self._keep_previous(self.target_path)
-                except OSError as ke:
-                    print(f"[Backup] Copia precedente non conservata: {ke}")
-                os.replace(temp_zip_path, self.target_path)
+            final_path = self._put_in_place(temp_zip_path, self.target_path)
 
             elapsed = int(time.time() - start_time)
-            final_size_mb = round(os.path.getsize(self.target_path) / (1024 * 1024), 1)
+            final_size_mb = round(os.path.getsize(final_path) / (1024 * 1024), 1)
 
             # 5. Step: Optional Cloud Sync (Google Drive / OneDrive) - ONLY if opt-in checkbox was checked
             cloud_synced = False
             cloud_err = None
             if self._will_copy_to_cloud():
                 try:
-                    self._copy_to_cloud(os.path.join(self.cloud_sync_dir, self.target_filename))
+                    self._copy_to_cloud(final_path, self._cloud_target())
                     cloud_synced = True
                 except Exception as ce:
                     cloud_err = str(ce)
@@ -656,12 +812,15 @@ class BackupManager:
                     status_msg = f"Backup completato in {elapsed}s: {final_size_mb} MB, ma la copia su Google Drive non è riuscita: {cloud_err}"
                 else:
                     status_msg = f"Backup completato in {elapsed}s: {final_size_mb} MB."
+                if final_path != self.target_path:
+                    status_msg += (f" Il backup precedente è aperto in un altro programma: quello nuovo si chiama "
+                                   f"{os.path.basename(final_path)}.")
                 self.progress["status"] = status_msg
                 self.progress["phase"] = "done"
                 self.progress["cloud_synced"] = cloud_synced
                 self.progress["cloud_error"] = cloud_err
                 # File non letti (bloccati o illeggibili) e quindi non salvati: prima non lo diceva nessuno
-                self.progress["skipped_files"] = sorted(skipped_files)
+                self.progress["skipped_files"] = sorted(_printable(f) for f in skipped_files)
                 self.progress["completed_at"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
                 self.progress["processed_mb"] = final_size_mb
                 self.progress["elapsed_seconds"] = elapsed
@@ -721,8 +880,8 @@ class BackupManager:
             return {"status": "error", "message": "Nessun server collegato."}
         total_bytes = 0
         files = 0
-        for root, dirs, names in os.walk(self.server_dir):
-            dirs[:] = [d for d in dirs if d.lower() not in BACKUP_IGNORED_DIRS]
+        for root, _dirs, names in _walk_server(
+                self.server_dir, lambda rel: not _is_excluded_from_backup(os.path.join(rel, "_"), False)):
             for f in names:
                 rel_p = os.path.relpath(os.path.join(root, f), self.server_dir)
                 if f == self.target_filename or _is_excluded_from_backup(rel_p, False):
@@ -736,10 +895,10 @@ class BackupManager:
         cloud_ok = bool(cloud_dir) and os.path.isdir(cloud_dir)
         # Solo le copie precedenti si possono togliere se manca spazio: l'ultimo backup resta finché il nuovo non è
         # completo, quindi il suo spazio non conta come libero (prima la stima diceva "ci sta" contando anche quello)
-        old_desktop = sum(os.path.getsize(p) for p in self.old_copies(self.target_path) if os.path.isfile(p))
+        old_desktop = sum(self._size(p) for p in self._own_old_copies(self.target_path))
         old_cloud = 0
         if cloud_ok:
-            old = os.path.join(cloud_dir, self.target_filename)
+            old = self._cloud_target()
             old_cloud = os.path.getsize(old) if os.path.isfile(old) else 0
         desk_free = self._free_bytes(self.desktop_dir)
         cloud_free = self._free_bytes(cloud_dir) if cloud_ok else None
@@ -760,19 +919,19 @@ class BackupManager:
     def _will_copy_to_cloud(self) -> bool:
         return bool(getattr(self, "copy_to_cloud", False) and self.cloud_sync_dir and os.path.isdir(self.cloud_sync_dir))
 
-    def _copy_to_cloud(self, dest: str):
+    def _copy_to_cloud(self, source: str, dest: str):
         """Copia lo ZIP nella cartella di Google Drive a blocchi, con avanzamento (barra 50-100%) e annullabile.
         Scrive prima un file .tmp: la copia vecchia su Drive resta finché quella nuova non è completa."""
-        size = os.path.getsize(self.target_path)
+        size = os.path.getsize(source)
         total_mb = round(size / (1024 * 1024), 1)
         tmp = dest + ".tmp"
         start = last = time.time()
         done = 0
         with self.lock:
             self.progress["phase"] = "cloud"
-            self.progress["current_file"] = self.target_filename
+            self.progress["current_file"] = os.path.basename(source)
         try:
-            with open(self.target_path, "rb") as src, open(tmp, "wb") as out:
+            with open(source, "rb") as src, open(tmp, "wb") as out:
                 while True:
                     if self.cancel_requested:
                         raise InterruptedError("copia annullata dall'utente")
@@ -799,7 +958,7 @@ class BackupManager:
                             self.progress["status"] = (f"Copia su Google Drive in corso: {pct}% "
                                                        f"({round(done / (1024 * 1024), 1)}/{total_mb} MB - {speed} MB/s)")
                         self._notify_subscribers()
-            shutil.copystat(self.target_path, tmp)
+            shutil.copystat(source, tmp)
             os.replace(tmp, dest)
         except BaseException:
             try:
@@ -810,8 +969,25 @@ class BackupManager:
                 self.cancel_requested = False
             raise
 
+    @staticmethod
+    def _safety_dirs(server_root: str) -> List[str]:
+        """Cartelle dei ripristini di questo server: <server>_prima_del_ripristino, con _2, _3… se quel nome era occupato."""
+        parent, name = os.path.split(server_root + RESTORE_SAFETY_SUFFIX)
+        pattern = re.compile(re.escape(os.path.normcase(name)) + r"(_\d+)?$")
+        try:
+            found = [n for n in os.listdir(parent) if pattern.match(os.path.normcase(n))]
+        except OSError:
+            return []
+        return [os.path.join(parent, n) for n in sorted(found) if os.path.isdir(os.path.join(parent, n))]
+
     def _restore_marker_path(self) -> str:
-        return os.path.join(os.path.abspath(self.server_dir) + RESTORE_SAFETY_SUFFIX, RESTORE_MARKER_NAME) if self.server_dir else ""
+        if not self.server_dir:
+            return ""
+        root = os.path.abspath(self.server_dir)
+        for d in self._safety_dirs(root):
+            if os.path.isfile(os.path.join(d, RESTORE_MARKER_NAME)):
+                return os.path.join(d, RESTORE_MARKER_NAME)
+        return os.path.join(root + RESTORE_SAFETY_SUFFIX, RESTORE_MARKER_NAME)
 
     def restore_interrupted(self) -> bool:
         """True se l'ultimo ripristino di questo server non è arrivato alla fine (programma chiuso, PC spento, errore)."""
@@ -833,15 +1009,20 @@ class BackupManager:
         confrontare (nessun backup sul Desktop, Drive non collegato); altrimenti il problema:
         "missing" (su Drive non c'è), "older" (su Drive è più vecchia), "size" (stessa data ma peso diverso)."""
         cloud_dir = self.cloud_sync_dir
-        if not os.path.isfile(self.target_path) or not cloud_dir or not os.path.isdir(cloud_dir):
+        if not cloud_dir or not os.path.isdir(cloud_dir):
             return None
-        desk_mtime = os.path.getmtime(self.target_path)
-        desk_size = os.path.getsize(self.target_path)
+        # Il più recente sul Desktop: può essere una copia con la data, se l'ultimo backup era aperto (_put_in_place)
+        found = [p for p in [self.target_path] + self._own_old_copies(self.target_path) if os.path.isfile(p)]
+        if not os.path.isfile(self.target_path) or not found:
+            return None
+        latest = max(found, key=os.path.getmtime)
+        desk_mtime = os.path.getmtime(latest)
+        desk_size = os.path.getsize(latest)
         info = {
             "desktop_date": datetime.fromtimestamp(desk_mtime).strftime("%d/%m/%Y %H:%M"),
             "desktop_mb": round(desk_size / (1024 * 1024), 1),
         }
-        cloud_path = os.path.join(cloud_dir, self.target_filename)
+        cloud_path = self._cloud_target()
         if not os.path.isfile(cloud_path):
             return dict(info, problem="missing")
         cloud_mtime = os.path.getmtime(cloud_path)
@@ -916,7 +1097,10 @@ class BackupManager:
                         if f.lower() != LEGACY_BACKUP_FILENAME.lower() and not self._cached_info(fp):
                             continue
                         if os.path.normcase(fp) != current:
-                            entry = self._backup_entry(fp, "cloud", f"cloud_{f}")
+                            # Con la sottocartella: due file con lo stesso nome avevano lo stesso id, e "Elimina"
+                            # sul più vecchio cancellava il più recente
+                            rel = os.path.relpath(fp, self.cloud_sync_dir).replace("\\", "/")
+                            entry = self._backup_entry(fp, "cloud", f"cloud_{rel}")
                             if entry:
                                 backups.append(entry)
             except Exception:
@@ -934,15 +1118,16 @@ class BackupManager:
         return backups
 
     def _resolve_known_backup(self, id_or_path: Optional[str]) -> Optional[str]:
-        if not id_or_path or id_or_path in ("desktop", self.target_filename):
+        if not id_or_path or id_or_path == "desktop":
             return self.target_path if os.path.exists(self.target_path) else None
         wanted = os.path.normcase(os.path.abspath(id_or_path)) if os.path.isabs(id_or_path) else None
-        for b in self.list_available_backups():
-            if b.get("id") == id_or_path or b.get("filename") == id_or_path:
+        backups = self.list_available_backups()
+        for b in backups:
+            if b.get("id") == id_or_path or (wanted and os.path.normcase(os.path.abspath(b["path"])) == wanted):
                 return b["path"]
-            if wanted and os.path.normcase(os.path.abspath(b["path"])) == wanted:
-                return b["path"]
-        return None
+        # Solo il nome del file: vale se ce n'è uno solo (lo stesso nome può stare sul Desktop e su Drive)
+        same_name = [b["path"] for b in backups if b.get("filename") == id_or_path]
+        return same_name[0] if len(same_name) == 1 else None
 
     def delete_backup(self, backup_id_or_path: str) -> Dict[str, Any]:
         with self.lock:
@@ -1008,6 +1193,8 @@ class BackupManager:
             if check and not confirm_other_server:
                 return check
 
+            server_root = os.path.abspath(self.server_dir)
+
             self.is_running = True
             self.cancel_requested = False
             self.progress = {
@@ -1038,15 +1225,192 @@ class BackupManager:
             last_notify = time.time()
             done_bytes = 0
             files_done = 0
-            failed_files = []
-            undo = []   # (file del server, dove è finito quello di prima o None se non c'era): per annullare
-            resume = False
+            undo = []        # (file del server, dove è finito quello di prima o None se non c'era, attributi): per annullare
+            made_dirs = []   # cartelle create dal ripristino
+            # Il mondo di adesso non si cancella: i file sostituiti o tolti si spostano (sullo stesso disco è immediato)
+            # in <server>_prima_del_ripristino accanto alla cartella del server.
+            old_safety = self._safety_dirs(server_root)
+            # Dopo un ripristino interrotto la cartella di sicurezza ha l'unica copia dei file di prima già sostituiti: si
+            # continua con quella
+            safety_root = next((d for d in old_safety if os.path.isfile(os.path.join(d, RESTORE_MARKER_NAME))), None)
+            resume = safety_root is not None
+            if resume:
+                old_safety.remove(safety_root)
+            else:
+                # Nome nuovo se quello di sempre è occupato: la copia del ripristino precedente si toglie solo quando
+                # questo è riuscito. Prima si cancellava subito e, se un suo file era aperto, il ripristino proseguiva
+                # senza mettere da parte niente
+                safety_root = server_root + RESTORE_SAFETY_SUFFIX
+                n = 2
+                while os.path.lexists(safety_root):
+                    safety_root = f"{server_root}{RESTORE_SAFETY_SUFFIX}_{n}"
+                    n += 1
 
             def _clear_marker():
                 try:
-                    os.remove(self._restore_marker_path())
+                    _retry_locked(lambda: os.remove(os.path.join(safety_root, RESTORE_MARKER_NAME)))
                 except OSError:
                     pass
+
+            def _file_attrs(path: str):
+                """Rende scrivibile il file e restituisce gli attributi di prima (permessi su Linux)."""
+                if os.path.islink(path) or not os.path.isfile(path):
+                    return None
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                attrs = _make_writable(path)
+                return attrs if os.name == "nt" else mode
+
+            def _put_attrs(path: str, attrs):
+                if attrs in (None, -1, 0xFFFFFFFF):
+                    return
+                try:
+                    if os.name == "nt":
+                        ctypes.windll.kernel32.SetFileAttributesW(path, attrs)
+                    else:
+                        os.chmod(path, attrs)
+                except Exception:
+                    pass
+
+            def _set_aside(path: str):
+                """Mette un file del server nella cartella di sicurezza. Restituisce (dove è finito, spostato): se non è
+                stato spostato ma solo copiato, è ancora al suo posto. OSError se non ci riesce: il file non è cambiato."""
+                dst = os.path.join(safety_root, os.path.relpath(path, server_root))
+                if resume:
+                    if os.path.lexists(dst):
+                        # Lì c'è già la versione di prima: quella nel server è del ripristino interrotto
+                        _retry_locked(lambda: os.remove(path))
+                        return dst, True
+                    up = os.path.dirname(dst)
+                    while not os.path.lexists(up):
+                        up = os.path.dirname(up)
+                    if not os.path.isdir(up):
+                        # Prima al posto della sua cartella c'era un file: questo l'ha creato il ripristino interrotto
+                        _retry_locked(lambda: os.remove(path))
+                        return None, True
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                try:
+                    _retry_locked(lambda: os.replace(path, dst))
+                    return dst, True
+                except OSError:
+                    # Aperto in un altro programma, o in una cartella collegata su un altro disco. Prima un .tmp: una
+                    # copia a metà (disco pieno, PC spento) non deve sembrare il file di prima
+                    try:
+                        shutil.copy2(path, dst + ".tmp")
+                        os.replace(dst + ".tmp", dst)
+                    except OSError:
+                        _discard(dst + ".tmp")
+                        raise
+                    return dst, False
+
+            def _discard(path: str):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+            def _take_away(path: str):
+                """Toglie un file dal server tenendolo nella cartella di sicurezza."""
+                attrs = _file_attrs(path)
+                try:
+                    aside, moved = _set_aside(path)
+                    if not moved:
+                        try:
+                            _retry_locked(lambda: os.remove(path))
+                        except OSError:
+                            _discard(aside)
+                            raise
+                except OSError:
+                    _put_attrs(path, attrs)
+                    raise
+                undo.append((path, aside, attrs))
+
+            def _ensure_dir(folder: str):
+                """Crea le cartelle che mancano. Un file con quel nome si mette da parte (prima il ripristino si fermava
+                lì ogni volta e il server restava bloccato); un collegamento non si sostituisce mai con una cartella."""
+                p = server_root
+                rel = os.path.relpath(folder, server_root)
+                for part in ([] if rel == "." else rel.split(os.sep)):
+                    p = os.path.join(p, part)
+                    if os.path.isdir(p):
+                        continue
+                    if _is_dir_link(p):
+                        raise OSError(f"{p}: {LINK_UNREACHABLE_MSG}")
+                    if os.path.lexists(p):
+                        _take_away(p)
+                    os.mkdir(p)
+                    made_dirs.append(p)
+
+            def _put_back() -> bool:
+                """Rimette il mondo com'era prima di questo ripristino. False se qualche file non è tornato a posto."""
+                ok = True
+
+                def _one(dest, aside, attrs):
+                    if aside is None:
+                        if os.path.lexists(dest):
+                            _make_writable(dest)
+                            os.remove(dest)
+                        return
+                    if os.path.isdir(dest) and not _is_dir_link(dest):
+                        _remove_empty_dirs(dest)      # cartella creata al posto di un file
+                    elif os.path.isdir(aside) and os.path.lexists(dest):
+                        os.remove(dest)               # file creato al posto di una cartella
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    try:
+                        os.replace(aside, dest)
+                    except OSError:
+                        if os.path.isdir(aside):
+                            raise
+                        shutil.copy2(aside, dest)     # aperto in un altro programma, o su un altro disco
+                        _discard(aside)
+                    _put_attrs(dest, attrs)
+
+                for dest, aside, attrs in reversed(undo):
+                    try:
+                        _retry_locked(lambda: _one(dest, aside, attrs))
+                    except OSError as re_err:
+                        ok = False
+                        print(f"[Ripristino] {dest} non rimesso com'era: {re_err}")
+                for d in reversed(made_dirs):
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        pass
+                # Dopo un ripristino interrotto si rimettono solo i file toccati adesso: il mondo resta a metà
+                if ok and not resume:
+                    _clear_marker()
+                    _remove_empty_dirs(safety_root)
+                return ok and not resume
+
+            def _still_locked(infos) -> List[str]:
+                """Altri file del server bloccati, da dire tutti insieme all'utente. Non modifica nulla."""
+                names = []
+                for i in infos:
+                    p = os.path.join(server_root, i.filename)
+                    if self.cancel_requested:
+                        break
+                    if i.is_dir() or not os.path.isfile(p) or not os.access(p, os.W_OK):
+                        continue
+                    try:
+                        with open(p, "r+b"):
+                            pass
+                    except PermissionError:
+                        names.append(i.filename)
+                    except OSError:
+                        pass
+                return names
+
+            def _finish_failed(status: str, error: str, eta: str = ""):
+                with self.lock:
+                    self.progress["status"] = status
+                    self.progress["error"] = error
+                    self.progress["active"] = False
+                    self.progress["percent"] = 0
+                    self.progress["speed_mb_s"] = 0
+                    self.progress["eta_seconds"] = 0
+                    self.progress["eta_formatted"] = eta
+                    self.cancel_requested = False
+                    self.is_running = False
+                self._notify_subscribers()
 
             try:
                 with zipfile.ZipFile(src, 'r') as zf:
@@ -1064,7 +1428,6 @@ class BackupManager:
                     infolist = [i for i in infolist if i.filename != BACKUP_INFO_NAME]
                     total_bytes = sum(i.file_size for i in infolist if not i.is_dir())
                     files_total = len([i for i in infolist if not i.is_dir()])
-                    server_root = os.path.abspath(self.server_dir)
                     total_mb = round(total_bytes / (1024 * 1024), 1)
 
                     with self.lock:
@@ -1073,55 +1436,37 @@ class BackupManager:
                         self.progress["status"] = f"Avvio estrazione archivio ({total_mb} MB in {files_total} file)..."
                     self._notify_subscribers()
 
-                    # Il mondo di adesso non si cancella: i file sostituiti o tolti si spostano (sullo stesso disco
-                    # è immediato) in <server>_prima_del_ripristino accanto alla cartella del server. Si tiene solo
-                    # l'ultima: se si ripristina il backup sbagliato, il mondo di prima è ancora lì.
-                    safety_root = server_root + RESTORE_SAFETY_SUFFIX
-                    # Dopo un ripristino interrotto la cartella di sicurezza ha l'unica copia dei file di prima già
-                    # sostituiti: si tiene (prima si cancellava e quei file andavano persi)
-                    resume = os.path.isfile(os.path.join(safety_root, RESTORE_MARKER_NAME))
                     # I file di adesso si spostano (non liberano spazio): il disco del server deve contenere tutto il
                     # backup. Prima con poco spazio i file non scritti restavano solo nella cartella di sicurezza e il
                     # ripristino finiva "con successo" con un mondo a metà
                     needed = int(total_bytes * 1.02) + 64 * 1024 * 1024
-                    free = self._free_bytes(os.path.dirname(server_root) or server_root)
-                    if free is not None:
-                        if not resume:
-                            free += _tree_size(safety_root)   # la copia del ripristino precedente si cancella
-                        if free < needed:
+
+                    def _free():
+                        return self._free_bytes(os.path.dirname(server_root) or server_root)
+                    free = _free()
+                    if free is not None and free < needed:
+                        # La copia del ripristino precedente si toglie prima solo se così lo spazio basta
+                        reclaim = sum(_tree_size(d) for d in old_safety)
+                        if free + reclaim >= needed:
+                            for d in old_safety:
+                                try:
+                                    _remove_tree(d)
+                                except OSError as oe:
+                                    print(f"[Ripristino] {d} non tolta: {oe}")
+                            free = _free()
+                        if free is not None and free < needed:
                             raise RestoreSpaceError(RESTORE_SPACE_MSG.format(round(needed / 1024 ** 3, 1),
                                                                              round(free / 1024 ** 3, 1)))
-                    try:
-                        if os.path.isdir(safety_root) and not resume:
-                            _remove_tree(safety_root)
-                        os.makedirs(safety_root, exist_ok=True)
-                        with open(os.path.join(safety_root, RESTORE_MARKER_NAME), "w", encoding="utf-8") as mf:
-                            mf.write(os.path.basename(src))
-                    except OSError as se:
-                        print(f"[Ripristino] Cartella {safety_root} non creata ({se}): i file vecchi vengono sostituiti")
-                        safety_root = None
-
-                    def _set_aside(path: str) -> Optional[str]:
-                        """Sposta un file del server nella cartella di sicurezza (copia se lo spostamento non riesce).
-                        Restituisce dove è finito se è stato spostato (None se copiato o non messo da parte)."""
-                        if not safety_root:
-                            return None
-                        dst = os.path.join(safety_root, os.path.relpath(path, server_root))
+                    if not resume:
                         try:
-                            if resume and os.path.isfile(dst):
-                                # Lì c'è già la versione di prima: quella nel server è del ripristino interrotto
-                                os.remove(path)
-                                return dst
-                            os.makedirs(os.path.dirname(dst), exist_ok=True)
-                            try:
-                                os.replace(path, dst)
-                                return dst
-                            except OSError:
-                                shutil.copy2(path, dst)
-                                return dst
-                        except OSError as me:
-                            print(f"[Ripristino] {path} non messo da parte: {me}")
-                        return None
+                            os.makedirs(safety_root)
+                            with open(os.path.join(safety_root, RESTORE_MARKER_NAME), "w", encoding="utf-8") as mf:
+                                mf.write(os.path.basename(src))
+                        except OSError as se:
+                            print(f"[Ripristino] Cartella {safety_root} non creata: {se}")
+                            _clear_marker()
+                            _remove_empty_dirs(safety_root)
+                            raise RestoreSpaceError(RESTORE_NO_SAFETY_MSG.format(os.path.basename(safety_root)))
 
                     # File che il backup non è riuscito a leggere: non si rimettono (nei backup fatti fino alla
                     # 4.24.0 possono essere nello ZIP tagliati a metà) e quelli del server restano come sono
@@ -1130,31 +1475,55 @@ class BackupManager:
                         for p in meta.get("skipped", [])
                     }
                     CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB chunks
-                    for info in infolist:
+                    written = set()
+                    for idx, info in enumerate(infolist):
                         if self.cancel_requested:
                             raise InterruptedError("Ripristino annullato dall'utente.")
-                        if not info.is_dir() and os.path.normcase(os.path.normpath(info.filename)) in skipped_set:
+                        norm_name = os.path.normcase(os.path.normpath(info.filename))
+                        if not info.is_dir() and norm_name in skipped_set:
                             continue
 
                         dest = os.path.abspath(os.path.join(server_root, info.filename))
-                        if os.path.commonpath([server_root, dest]) != server_root:
-                            failed_files.append((info.filename, "percorso fuori dalla cartella del server"))
-                            continue
-
-                        if info.is_dir():
-                            os.makedirs(dest, exist_ok=True)
-                            continue
-
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        old_attrs = _make_writable(dest)
-                        moved_to = None
+                        old_attrs = None
                         try:
-                            existed = os.path.isfile(dest)
-                            if existed:
-                                moved_to = _set_aside(dest)
-                            if moved_to or not existed:
-                                undo.append((dest, moved_to))
-                            with zf.open(info) as src_f, open(dest, "wb") as out_f:
+                            if os.path.commonpath([server_root, dest]) != server_root or (dest == server_root and not info.is_dir()):
+                                raise OSError("percorso fuori dalla cartella del server")
+                            if info.is_dir():
+                                _ensure_dir(dest)
+                                continue
+
+                            _ensure_dir(os.path.dirname(dest))
+                            aside, moved = None, True
+                            if norm_name in written:
+                                pass   # nome ripetuto nello ZIP: il file di prima è già da parte, questo è del backup
+                            elif os.path.isdir(dest):
+                                # Cartella al posto di un file del backup: da parte tutta intera
+                                aside = os.path.join(safety_root, os.path.relpath(dest, server_root))
+                                if _is_dir_link(dest) or os.path.lexists(aside):
+                                    raise OSError("al posto del file c'è una cartella")
+                                os.makedirs(os.path.dirname(aside), exist_ok=True)
+                                _retry_locked(lambda: os.replace(dest, aside))
+                                undo.append((dest, aside, None))
+                            else:
+                                if os.path.lexists(dest):
+                                    old_attrs = _file_attrs(dest)
+                                    try:
+                                        aside, moved = _set_aside(dest)
+                                    except OSError:
+                                        _put_attrs(dest, old_attrs)
+                                        raise
+                                undo.append((dest, aside, old_attrs))
+                            try:
+                                out_f = _retry_locked(lambda: open(dest, "wb"))
+                            except OSError:
+                                if not moved:
+                                    # Bloccato in scrittura: è ancora quello di prima, non c'è niente da rimettere
+                                    undo.pop()
+                                    _discard(aside)
+                                    _put_attrs(dest, old_attrs)
+                                raise
+                            written.add(norm_name)
+                            with out_f, zf.open(info) as src_f:
                                 while True:
                                     if self.cancel_requested:
                                         raise InterruptedError("Ripristino annullato dall'utente.")
@@ -1194,21 +1563,15 @@ class BackupManager:
                                 except Exception:
                                     pass
                             # Restore file attributes if previously saved
-                            if old_attrs not in (None, -1, 0xFFFFFFFF):
-                                try:
-                                    ctypes.windll.kernel32.SetFileAttributesW(dest, old_attrs)
-                                except Exception:
-                                    pass
+                            if os.name == "nt":
+                                _put_attrs(dest, old_attrs)
                         except InterruptedError:
                             raise
                         except Exception as fe:
-                            failed_files.append((info.filename, str(fe)))
-                            if moved_to:
-                                # File non scritto: torna al suo posto quello di prima (prima mancava dal mondo)
-                                try:
-                                    os.replace(moved_to, dest)   # sostituisce anche un file scritto a metà
-                                except OSError as be:
-                                    print(f"[Ripristino] {dest} non rimesso a posto: {be}")
+                            # Un file non ripristinato = mondo misto: ci si ferma e si rimette tutto com'era. Prima si
+                            # proseguiva e finiva "con successo", con il server avviabile
+                            print(f"[Ripristino] {info.filename} non ripristinato: {fe}")
+                            raise RestoreFilesError([info.filename] + _still_locked(infolist[idx + 1:]), _is_disk_full(fe))
 
                     # Pulizia dei file creati dopo il backup. Si eliminano SOLO i file che il backup avrebbe salvato:
                     # quelli esclusi (backups/, crash-reports/, Distant Horizons se escluso, file di sistema...) non si toccano.
@@ -1217,40 +1580,70 @@ class BackupManager:
                         for i in infolist
                         if not i.is_dir()
                     }
-                    for root, dirs, files in os.walk(server_root, topdown=False):
-                        if self.cancel_requested:
-                            raise InterruptedError("Ripristino annullato dall'utente.")
+                    backup_dirs = set()
+                    for name in backup_file_set:
+                        up = os.path.dirname(name)
+                        while up and up not in backup_dirs:
+                            backup_dirs.add(up)
+                            up = os.path.dirname(up)
+
+                    def _clean_dir(rel: str) -> bool:
+                        norm = os.path.normcase(rel)
+                        if norm in skipped_set or _is_excluded_from_backup(os.path.join(rel, "_"), exclude_lod):
+                            return False
+                        # Cartella collegata: solo se il backup ne ha i file. I backup vecchi fatti su Linux non ce li
+                        # hanno, e si sarebbe tolto tutto il mondo che sta sull'altro disco
+                        return norm in backup_dirs or not _is_dir_link(os.path.join(server_root, rel))
+
+                    tree = list(_walk_server(server_root, _clean_dir))
+                    not_removed = []
+                    for root, dirs, files in tree:
                         for f in files:
+                            if self.cancel_requested:
+                                raise InterruptedError("Ripristino annullato dall'utente.")
                             full_f = os.path.join(root, f)
                             rel_f = os.path.relpath(full_f, server_root)
                             if _is_excluded_from_backup(rel_f, exclude_lod):
                                 continue
                             norm_rel = os.path.normcase(os.path.normpath(rel_f))
-                            if norm_rel not in backup_file_set and norm_rel not in skipped_set:
-                                try:
-                                    _make_writable(full_f)
-                                    _set_aside(full_f)
-                                    if os.path.exists(full_f):
-                                        os.remove(full_f)
-                                except Exception:
-                                    pass
-                        rel_root = os.path.relpath(root, server_root)
-                        if rel_root != "." and not _is_excluded_from_backup(os.path.join(rel_root, "_"), exclude_lod):
+                            if norm_rel in backup_file_set or norm_rel in skipped_set or not os.path.lexists(full_f):
+                                continue
+                            try:
+                                _take_away(full_f)
+                            except OSError as fe:
+                                print(f"[Ripristino] {rel_f} non tolto: {fe}")
+                                not_removed.append(rel_f.replace("\\", "/"))
+                    if not_removed:
+                        raise RestoreFilesError(not_removed)
+                    for root, dirs, files in reversed(tree):
+                        if self.cancel_requested:
+                            raise InterruptedError("Ripristino annullato dall'utente.")
+                        if root != server_root and not _is_dir_link(root):
                             try:
                                 if not os.listdir(root):
                                     os.rmdir(root)
-                            except Exception:
+                            except OSError:
                                 pass
+                    if self.cancel_requested:
+                        raise InterruptedError("Ripristino annullato dall'utente.")
 
                     _clear_marker()
+                    undo.clear()   # da qui il ripristino è riuscito: non si torna più indietro
+                    made_dirs.clear()
+                    # Si tiene solo l'ultima copia: se si è ripristinato il backup sbagliato, il mondo di prima è lì
+                    for d in old_safety:
+                        if os.path.isdir(d):
+                            try:
+                                _remove_tree(d)
+                            except OSError as oe:
+                                print(f"[Ripristino] {d} non tolta: {oe}")
                     elapsed = max(1, int(time.time() - start_time))
                     final_mb = round(done_bytes / (1024 * 1024), 1)
                     avg_speed = round(final_mb / max(0.1, elapsed), 1)
                     status_text = f"Ripristino completato con successo in {elapsed}s! Mondo ripristinato ({files_done} file, {final_mb} MB)."
-                    if failed_files:
-                        status_text += f" (Avviso: {len(failed_files)} file secondari saltati)"
-                    if safety_root:
-                        status_text += f" Il mondo di prima è nella cartella {os.path.basename(safety_root)}."
+                    if skipped_set:
+                        status_text += f" (Avviso: {len(skipped_set)} file mancavano già nel backup e sono rimasti come prima)"
+                    status_text += f" Il mondo di prima è nella cartella {os.path.basename(safety_root)}."
 
                     with self.lock:
                         self.is_running = False
@@ -1267,13 +1660,7 @@ class BackupManager:
                     self._notify_subscribers()
 
             except RestoreSpaceError as se:
-                with self.lock:
-                    self.is_running = False
-                    self.cancel_requested = False
-                    self.progress["active"] = False
-                    self.progress["status"] = str(se)
-                    self.progress["error"] = str(se)
-                self._notify_subscribers()
+                _finish_failed(str(se), str(se))
             except InterruptedError:
                 with self.lock:
                     self.progress["status"] = "Ripristino annullato e bloccato dall'utente."
@@ -1281,41 +1668,32 @@ class BackupManager:
                 # Il mondo torna com'era: prima restava metà del backup e metà del mondo di prima. is_running resta vero
                 # finché i file non sono a posto: prima diventava falso subito e in quei secondi si potevano avviare il
                 # server o un altro backup con il mondo ancora a metà
-                rolled_back = True
-                for dest, aside in reversed(undo):
-                    try:
-                        if aside and os.path.exists(aside):
-                            os.replace(aside, dest)
-                        elif not aside and os.path.exists(dest):
-                            os.remove(dest)
-                    except OSError as re_err:
-                        rolled_back = False
-                        print(f"[Ripristino] {dest} non rimesso com'era: {re_err}")
-                # Dopo un ripristino interrotto annullare rimette solo i file toccati adesso: il mondo resta a metà
-                if rolled_back and not resume:
-                    _clear_marker()
-                with self.lock:
-                    if resume:
-                        self.progress["status"] = RESTORE_INTERRUPTED_MSG
+                if _put_back():
+                    status = RESTORE_CANCELLED_MSG
+                else:
+                    status = RESTORE_INTERRUPTED_MSG if resume else RESTORE_CANCELLED_PARTIAL_MSG
+                _finish_failed(status, "Operazione annullata dall'utente.", "Annullato")
+            except RestoreFilesError as rf:
+                if _put_back():
+                    if rf.disk_full:
+                        # Prima diceva di chiudere i programmi che usano i file: il motivo è lo spazio finito a metà
+                        msg = RESTORE_SPACE_MSG.format(round(needed / 1024 ** 3, 1),
+                                                       round((_free() or 0) / 1024 ** 3, 1))
                     else:
-                        self.progress["status"] = RESTORE_CANCELLED_MSG if rolled_back else RESTORE_CANCELLED_PARTIAL_MSG
-                    self.progress["error"] = "Operazione annullata dall'utente."
-                    self.progress["active"] = False
-                    self.progress["percent"] = 0
-                    self.progress["speed_mb_s"] = 0
-                    self.progress["eta_seconds"] = 0
-                    self.progress["eta_formatted"] = "Annullato"
-                    self.cancel_requested = False
-                    self.is_running = False
-                self._notify_subscribers()
+                        msg = rf.format(RESTORE_FAILED_MSG)
+                else:
+                    msg = rf.format(RESTORE_FAILED_PARTIAL_MSG, os.path.basename(safety_root))
+                _finish_failed(msg, msg)
             except Exception as e:
-                with self.lock:
-                    self.is_running = False
-                    self.cancel_requested = False
-                    self.progress["active"] = False
-                    self.progress["status"] = f"Errore nel ripristino: {e}"
-                    self.progress["error"] = str(e)
-                self._notify_subscribers()
+                # Anche per un errore imprevisto il mondo torna com'era: prima restava a metà e bloccato
+                restored = _put_back() if undo or not resume else False
+                status = f"Errore nel ripristino: {e}"
+                if not restored and os.path.isfile(os.path.join(safety_root, RESTORE_MARKER_NAME)):
+                    status += " " + RESTORE_INTERRUPTED_MSG
+                _finish_failed(status, str(e) or status)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        t = threading.Thread(target=_worker, daemon=True)
+        with self.lock:
+            self._worker_thread = t
+        t.start()
         return {"status": "success", "message": "Ripristino avviato in background."}

@@ -34,6 +34,7 @@ import json
 import uuid
 import base64
 import hashlib
+import secrets
 import asyncio
 import socket
 import time
@@ -61,6 +62,7 @@ from server_installer import ForgeServerInstaller
 import instance_manager
 import modrinth_store
 import pc_updater
+import platform_utils
 from pin_rules import is_default_pin, validate_new_pin
 from remote_access import RemoteAccess, DEFAULT_REMOTE_PORT
 from pc_version import PC_BUILD, PC_VERSION
@@ -300,6 +302,8 @@ remote_access.url_subscribers.append(on_remote_url_changed)
 
 _last_backup_notified_timestamp = None
 RESTORE_DONE_MSG = "Ripristino del backup completato con successo: il server si può avviare."
+# Dopo il "!" del messaggio di fine backup: l'app riconosce la frase e mostra questa parte così com'è
+CLOUD_COPY_FAILED_NOTE = " Attenzione: la copia su Google Drive non è riuscita."
 
 def broadcast_backup_to_ws(backup_item: dict):
     global _last_backup_notified_timestamp
@@ -311,11 +315,16 @@ def broadcast_backup_to_ws(backup_item: dict):
         is_active = backup_item.get("active", False)
         pct = backup_item.get("percent", 0)
         completed_at = backup_item.get("completed_at")
-        if not is_active and pct == 100 and completed_at and completed_at != _last_backup_notified_timestamp:
+        # Senza errori: un ripristino non riuscito non deve mai arrivare al telefono come "Ripristino Completato!"
+        if (not is_active and pct == 100 and completed_at and not backup_item.get("error")
+                and completed_at != _last_backup_notified_timestamp):
             _last_backup_notified_timestamp = completed_at
             size_mb = backup_item.get("processed_mb", backup_item.get("existing_backup_size_mb", 0.0))
             elapsed = backup_item.get("elapsed_seconds", 0)
-            cloud_str = " (Sincronizzato su Cloud)" if backup_item.get("cloud_synced") else ""
+            cloud_error = backup_item.get("cloud_error")
+            # Prima, se la copia su Drive non riusciva, l'avviso diceva solo "terminato con successo"
+            cloud_str = (" (Sincronizzato su Cloud)" if backup_item.get("cloud_synced")
+                         else CLOUD_COPY_FAILED_NOTE if cloud_error else "")
             elapsed_fmt = f" in {elapsed}s" if elapsed > 0 else ""
             msg = f"Il backup del server Minecraft da {size_mb} MB è terminato con successo{elapsed_fmt}!{cloud_str}"
             title = "Backup Server Completato!"
@@ -324,6 +333,8 @@ def broadcast_backup_to_ws(backup_item: dict):
                 msg, title = RESTORE_DONE_MSG, "Ripristino Completato!"
             if hasattr(manager, 'add_log'):
                 manager.add_log(f"[Backup] {msg}")
+                if cloud_error and backup_item.get("operation") != "restore":
+                    manager.add_log(f"[Backup] Copia su Google Drive non riuscita: {cloud_error}")
                 skipped = backup_item.get("skipped_files") or []
                 if skipped and backup_item.get("operation") != "restore":
                     names = ", ".join(skipped[:5]) + (" ..." if len(skipped) > 5 else "")
@@ -405,6 +416,9 @@ class RestoreRequest(BaseModel):
     # Ripristinare anche se il backup è di un altro server (o non si sa di quale): l'utente l'ha confermato
     confirm_other_server: bool = False
 
+class DownloadTicketRequest(BaseModel):
+    id: str = "desktop"
+
 class DeleteBackupRequest(BaseModel):
     id: Optional[str] = None
     path: Optional[str] = None
@@ -473,6 +487,7 @@ class SaveFileRequest(BaseModel):
     path: Optional[str] = None
     subpath: Optional[str] = None
     content: str = ""
+    instance_id: Optional[str] = None   # server attivo quando il file è stato aperto
 
 class CreateItemRequest(BaseModel):
     path: Optional[str] = None
@@ -635,7 +650,14 @@ def _close_revoked_websockets():
     async def _close():
         for ws in list(active_websockets):
             tok = getattr(ws.state, "auth_token", None)
-            if (tok and tok not in valid_auth_tokens) or (remote_access.user_closed and getattr(ws.state, "internet", False)):
+            if getattr(ws.state, "lan_without_pin", False):
+                # Entrato da un altro dispositivo con "Richiedi PIN" spento: riacceso, resta solo chi ha già dato il PIN.
+                # Prima continuava a vedere la console e a mandare comandi finché non si scollegava
+                revoked = (manager.config.get("require_pin_for_remote", True)
+                           and not (tok and tok in valid_auth_tokens))
+            else:
+                revoked = bool(tok) and tok not in valid_auth_tokens
+            if revoked or (remote_access.user_closed and getattr(ws.state, "internet", False)):
                 if ws in active_websockets:
                     active_websockets.remove(ws)
                 try:
@@ -838,16 +860,7 @@ async def lifespan(app: FastAPI):
                 }),
                 loop
             )
-            new_list = info.get("new_versions", [])
-            if new_list:
-                summary_names = ", ".join([f"{nv['loader'].capitalize()} {nv['version']}" for nv in new_list[:3]])
-                asyncio.run_coroutine_threadsafe(
-                    _async_broadcast({
-                        "type": "toast_info",
-                        "message": f"Nuove versioni rilevate e aggiunte all'elenco: {summary_names}!"
-                    }),
-                    loop
-                )
+            # Solo questo messaggio: il pannello mostra già l'avviso con i nomi delle versioni (prima ne arrivavano due)
 
     forge_installer.start_version_watcher(interval_seconds=1200, callback=on_new_versions_detected)
 
@@ -891,6 +904,105 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Voxarium", version=f"{PC_VERSION} (Build {PC_BUILD})", lifespan=lifespan)
 
+# Dimensione massima del corpo delle richieste. Prima non c'era: FastAPI legge tutto in memoria prima di controllare il
+# PIN, quindi chiunque (anche da internet) poteva riempire la RAM del PC con una sola richiesta enorme
+MAX_BODY_WITHOUT_PIN = 64 * 1024
+# Con l'accesso: il file più grande dell'editor è 5 MB e nel JSON un carattere può diventarne 6 (\u0000)
+MAX_BODY_WITH_PIN = 32 * 1024 * 1024
+# Metà di un'emoji (es. un testo tagliato nel punto sbagliato): Python la accetta nel JSON ma non la sa più scrivere
+_HALF_EMOJI = re.compile(rb"\\u[dD][89a-fA-F]")
+# Caricamenti veri, scritti su disco a pezzi e senza limite: controllano il PIN prima di leggere il corpo
+UPLOAD_PATHS = ("/api/files/upload", "/api/mods/upload_file")
+BODY_TOO_LARGE_MSG = "Richiesta troppo grande."
+
+
+def clean_text(value):
+    """Toglie le mezze emoji dai testi di un dato JSON. Una sola, finita nella chat o nel registro, faceva rispondere
+    errore 500 a /api/status e chiudeva la connessione di tutti i pannelli finché restava in elenco."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [clean_text(v) for v in value]
+    if isinstance(value, dict):
+        return {clean_text(k): clean_text(v) for k, v in value.items()}
+    return value
+
+
+class SafeJSONResponse(JSONResponse):
+    """Risposta che non fallisce se un testo (es. il nome di un file del server) ha caratteri non scrivibili."""
+
+    def render(self, content) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return super().render(clean_text(content))
+
+
+app.router.default_response_class = SafeJSONResponse
+
+
+class BodySizeLimitMiddleware:
+    """Legge il corpo contando i byte arrivati davvero (Content-Length può mancare o mentire) e lo passa alla rotta
+    solo se sta nel limite."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS")
+                or scope["path"] in UPLOAD_PATHS):
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        denied = None
+        try:
+            verify_admin_access(request)
+            limit = MAX_BODY_WITH_PIN
+        except HTTPException as e:
+            denied, limit = e, MAX_BODY_WITHOUT_PIN
+        length = request.headers.get("content-length", "")
+        too_large = length.isdigit() and int(length) > limit
+        body = bytearray()
+        more = not too_large
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                # Il client si è scollegato: la risposta non arriva a nessuno, ma senza ogni caricamento interrotto
+                # scriveva un errore lungo nel registro
+                await JSONResponse({"detail": "Richiesta interrotta."}, status_code=400)(scope, receive, send)
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > limit:
+                too_large, more = True, False
+        if too_large:
+            # Accesso scaduto mentre si salvava un file: stessa risposta di sempre, così pannello e app chiedono il PIN
+            if denied is not None and scope["path"] != "/api/auth/verify":
+                response = JSONResponse({"detail": denied.detail}, status_code=denied.status_code)
+            else:
+                response = JSONResponse({"detail": BODY_TOO_LARGE_MSG}, status_code=413)
+            await response(scope, receive, send)
+            return
+        if _HALF_EMOJI.search(body):
+            try:
+                body = json.dumps(clean_text(json.loads(body))).encode("ascii")
+            except (ValueError, RecursionError):
+                pass   # non è JSON: risponde la rotta
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+# Aggiunto per primo: lavora dopo gli altri controlli (altri siti, accesso chiuso, "//" nel percorso)
+app.add_middleware(BodySizeLimitMiddleware)
+
 @app.middleware("http")
 async def block_cross_site_middleware(request: Request, call_next):
     # Nessun CORS: solo pagine servite da questo backend (stesso indirizzo) possono chiamare le API
@@ -910,6 +1022,15 @@ async def normalize_slashes_middleware(request: Request, call_next):
     if "//" in raw_path:
         request.scope["path"] = re.sub(r"/+", "/", raw_path)
     return await call_next(request)
+
+@app.middleware("http")
+async def no_framing_middleware(request: Request, call_next):
+    # Il pannello non si apre dentro la pagina di un altro sito: sul PC Host, dove il PIN non serve, un sito malevolo
+    # poteva mostrarlo invisibile e far premere i suoi pulsanti a chi credeva di cliccare altro
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    return response
 
 # Routes
 def _host_id() -> str:
@@ -1208,7 +1329,7 @@ def refresh_upnp_port(request: Request):
     return res
 
 # Auth Routes
-_auth_failed_attempts: Dict[str, List[tuple]] = {}   # IP -> [(ora, impronta del PIN sbagliato)]
+_auth_failed_attempts: Dict[str, List[tuple]] = {}   # IP -> [(ora, impronta del PIN sbagliato)], una voce per PIN
 AUTH_LOCK_SECONDS = 600
 AUTH_MAX_WRONG_PINS = 5
 _auth_lock = threading.Lock()
@@ -1252,7 +1373,10 @@ def verify_pin(req: VerifyPinRequest, request: Request):
         # Tentativi sbagliati degli ultimi 10 minuti: (ora, impronta del PIN). Contano solo i PIN DIVERSI: l'app che
         # ritenta da sola il vecchio PIN salvato non deve far bloccare il telefono (non è chi prova a indovinare)
         attempts = [a for a in _auth_failed_attempts.get(client_ip, []) if now - a[0] < AUTH_LOCK_SECONDS]
-        _auth_failed_attempts[client_ip] = attempts
+        if attempts:
+            _auth_failed_attempts[client_ip] = attempts
+        else:
+            _auth_failed_attempts.pop(client_ip, None)
         if len({a[1] for a in attempts}) >= AUTH_MAX_WRONG_PINS:
             return _too_many_pins(attempts, AUTH_LOCK_SECONDS, now, "Troppi PIN errati: accesso bloccato. Riprova tra {}.")
         if internet:
@@ -1287,10 +1411,16 @@ def verify_pin(req: VerifyPinRequest, request: Request):
     locked_now = False
     with _auth_lock:
         pin_mark = hashlib.sha256(str(req.pin or "").strip().encode("utf-8")).hexdigest()[:16]
-        _auth_failed_attempts.setdefault(client_ip, []).append((now, pin_mark))
+        # Una voce per ogni PIN diverso, con l'ora dell'ultima prova. Prima lo stesso PIN ripetuto (che non fa scattare
+        # il blocco) aggiungeva una voce ogni volta: la lista cresceva senza limite e rallentava tutto il programma
+        if len(_auth_failed_attempts) > 1000:   # indirizzi con i tentativi ormai scaduti
+            for ip in [k for k, v in _auth_failed_attempts.items() if not v or now - v[-1][0] >= AUTH_LOCK_SECONDS]:
+                del _auth_failed_attempts[ip]
+        attempts = _auth_failed_attempts.setdefault(client_ip, [])
+        attempts[:] = [a for a in attempts if a[1] != pin_mark] + [(now, pin_mark)]
         if internet:
             before = len({a[1] for a in _internet_failed_attempts})
-            _internet_failed_attempts.append((now, pin_mark))
+            _internet_failed_attempts[:] = [a for a in _internet_failed_attempts if a[1] != pin_mark] + [(now, pin_mark)]
             locked_now = before < AUTH_INTERNET_MAX_WRONG_PINS <= len({a[1] for a in _internet_failed_attempts})
     if locked_now:
         _alert_internet_pin_lock()   # una sola volta, quando scatta il blocco (ntfy non va tempestato)
@@ -1470,12 +1600,18 @@ def reset_timer(request: Request):
     _broadcast_status_now()
     return res
 
+def _require_saved(res: Dict[str, Any]) -> Dict[str, Any]:
+    """Impostazione cambiata ma non scritta in config.json (disco pieno): prima pannello e app dicevano "salvato"."""
+    if not res.pop("saved", True):
+        raise HTTPException(status_code=507, detail=platform_utils.CONFIG_NOT_SAVED_MSG)
+    return res
+
 @app.post("/api/timer/toggle")
 def toggle_timer(req: ToggleRequest, request: Request):
     verify_admin_access(request)
     res = manager.toggle_scheduled_restart(enabled=req.enabled)
     _broadcast_status_now()
-    return res
+    return _require_saved(res)
 
 # Crash Protection Routes
 @app.post("/api/crash/toggle")
@@ -1483,7 +1619,7 @@ def toggle_crash(req: ToggleRequest, request: Request):
     verify_admin_access(request)
     res = manager.toggle_auto_restart_crash(enabled=req.enabled)
     _broadcast_status_now()
-    return res
+    return _require_saved(res)
 
 @app.post("/api/crash/reset-lock")
 def reset_crash_lock(request: Request):
@@ -1668,12 +1804,15 @@ def update_config(req: ConfigUpdateRequest, request: Request):
             backup_mgr.server_dir = os.path.abspath(new_dir) if new_dir else ""
         for k, v in update_data.items():
             current[k] = v
-        manager.save_config(current)
+        saved = manager.save_config(current)
         if new_dir and new_dir != old_dir:
             _sync_active_instance_with_config()
         if pin_changed:
             valid_auth_tokens.revoke_all_except(request.headers.get("X-Admin-Token"))
-            _close_revoked_websockets()
+        _close_revoked_websockets()   # PIN cambiato o "Richiedi PIN" riacceso: fuori chi non ha un accesso valido
+        if pin_changed:
+            with _download_tickets_lock:
+                _download_tickets.clear()
         if not (new_dir and new_dir != old_dir):
             # Stesso server: file e comando di avvio anche nel server attivo dell'elenco. Prima cambiava solo
             # config.json e, passando a un altro server e tornando, tornava quello vecchio
@@ -1696,6 +1835,9 @@ def update_config(req: ConfigUpdateRequest, request: Request):
             manager.crash_retry_delay = update_data["crash_retry_delay_seconds"]
     if port_res or current.get("server_dir", "") != old_dir:
         request_minecraft_port_sync()   # router e indirizzo da copiare aggiornati subito, senza riavviare il programma
+    if not saved:
+        # Prima rispondeva "salvato" anche a disco pieno: al riavvio tornavano le impostazioni (e il PIN) di prima
+        raise HTTPException(status_code=507, detail=platform_utils.CONFIG_NOT_SAVED_MSG)
     safe_cfg = {k: v for k, v in manager.config.items() if k not in SECRET_CONFIG_KEYS}
     safe_cfg["admin_pin_is_default"] = pin_is_default()
     safe_cfg["admin_pin_set"] = bool(manager.config.get("admin_pin"))
@@ -1782,9 +1924,17 @@ def api_set_autostart(req: AutoStartRequest, request: Request):
     return {"status": "success" if success else "error", "autostart": get_windows_autostart()}
 
 # Backup Routes
+PUBLIC_BACKUP_KEYS = ("active", "operation", "percent", "completed_at", "processed_mb", "total_mb", "eta_seconds",
+                      "eta_formatted", "elapsed_seconds", "speed_mb_s", "existing_backup_exists")
+
 @app.get("/api/backup/status")
 def get_backup_status(request: Request):
-    return hide_private_paths(backup_mgr.get_status(), request)
+    st = backup_mgr.get_status()
+    if not has_admin_access(request):
+        # Solo l'avanzamento: messaggi d'errore, file in lavorazione e file saltati contengono percorsi del PC (con il
+        # nome utente di Windows) e nomi dei file del server. Prima si leggevano senza PIN, anche da internet
+        st = {k: st[k] for k in PUBLIC_BACKUP_KEYS if k in st}
+    return st
 
 @app.get("/api/backup/estimate")
 def api_backup_estimate(request: Request):
@@ -1798,7 +1948,7 @@ def api_backup_estimate(request: Request):
 @app.post("/api/backup/start")
 async def start_backup(request: Request):
     verify_admin_access(request)
-    is_stopped = server_fully_stopped()
+    is_stopped = await asyncio.to_thread(server_fully_stopped)
     copy_cloud = False
     try:
         body = await request.json()
@@ -1808,7 +1958,8 @@ async def start_backup(request: Request):
         pass
     # Sempre tutta la cartella del server (scelta dell'utente del 26/10/2026): exclude_lod_cache delle versioni
     # precedenti del pannello e dell'app non viene più considerato
-    res = backup_mgr.start_backup(is_server_stopped=is_stopped, exclude_lod_cache=False, copy_to_cloud=copy_cloud)
+    res = await asyncio.to_thread(backup_mgr.start_backup, is_server_stopped=is_stopped, exclude_lod_cache=False,
+                                  copy_to_cloud=copy_cloud)
     if res.get("status") == "error":
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res
@@ -1829,38 +1980,58 @@ def download_backup_zip(request: Request):
     path = backup_mgr.target_path
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Nessun file di backup trovato sul Desktop. Avvia prima la creazione del backup.")
-    filename = os.path.basename(path)
-    return FileResponse(
-        path,
-        media_type="application/zip",
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
-    )
+    return _zip_response(path)
 
-@app.get("/api/backup/download-item")
-def download_backup_item(request: Request, id: str = "desktop"):
-    verify_admin_access(request)
+def _zip_response(path: str) -> FileResponse:
+    # Il nome lo codifica FileResponse: l'intestazione scritta a mano dava errore 500 con i nomi non latini
+    # (es. un server "Supraviețuire" o "Сервер") e quel backup non si poteva scaricare
+    return FileResponse(path, media_type="application/zip", filename=os.path.basename(path))
+
+def _backup_path_by_id(id: str) -> Optional[str]:
+    """File del backup con questo id; con il solo nome del file se ce n'è uno solo (più cartelle su Drive possono
+    avere backup con lo stesso nome)."""
     backups = backup_mgr.list_available_backups()
-    for b in backups:
-        if b.get("id") == id or b.get("filename") == id:
-            p = b.get("path")
-            if p and os.path.exists(p):
-                return FileResponse(
-                    p,
-                    media_type="application/zip",
-                    filename=os.path.basename(p),
-                    headers={"Content-Disposition": f'attachment; filename="{os.path.basename(p)}"'}
-                )
+    found = [b for b in backups if b.get("id") == id] or [b for b in backups if b.get("filename") == id]
+    if len(found) == 1 and found[0].get("path") and os.path.exists(found[0]["path"]):
+        return found[0]["path"]
     # Solo il backup principale ("desktop" o il suo nome): prima un backup che non c'era più faceva scaricare quello
     # del server attivo, con un altro nome
-    if id in ("desktop", backup_mgr.target_filename) and os.path.exists(backup_mgr.target_path):
-        return FileResponse(
-            backup_mgr.target_path,
-            media_type="application/zip",
-            filename=backup_mgr.target_filename,
-            headers={"Content-Disposition": f'attachment; filename="{backup_mgr.target_filename}"'}
-        )
-    raise HTTPException(status_code=404, detail="File di backup non trovato.")
+    if (id == "desktop" or (not found and id == backup_mgr.target_filename)) and os.path.exists(backup_mgr.target_path):
+        return backup_mgr.target_path
+    return None
+
+# Scaricamento fatto dal browser (senza tenere in memoria decine di GB): il browser non può mandare X-Admin-Token, quindi
+# il pannello chiede con il PIN un biglietto che vale una volta sola, per quel backup e per pochi secondi
+DOWNLOAD_TICKET_SECONDS = 60
+_download_tickets: Dict[str, tuple] = {}   # biglietto -> (scadenza, id del backup)
+_download_tickets_lock = threading.Lock()
+
+@app.post("/api/backup/download-ticket")
+def create_download_ticket(req: DownloadTicketRequest, request: Request):
+    verify_admin_access(request)
+    if not _backup_path_by_id(req.id):
+        raise HTTPException(status_code=404, detail="File di backup non trovato.")
+    ticket = secrets.token_urlsafe(32)
+    now = time.time()
+    with _download_tickets_lock:
+        for old in [t for t, (expires, _) in _download_tickets.items() if expires < now]:
+            del _download_tickets[old]
+        _download_tickets[ticket] = (now + DOWNLOAD_TICKET_SECONDS, req.id)
+    return {"ticket": ticket}
+
+@app.get("/api/backup/download-item")
+def download_backup_item(request: Request, id: str = "desktop", ticket: str = ""):
+    if ticket:
+        with _download_tickets_lock:
+            expires, id = _download_tickets.pop(ticket, (0, ""))
+        if time.time() > expires:
+            raise HTTPException(status_code=403, detail="Scaricamento scaduto: riprova dal pannello.")
+    else:
+        verify_admin_access(request)
+    path = _backup_path_by_id(id)
+    if not path:
+        raise HTTPException(status_code=404, detail="File di backup non trovato.")
+    return _zip_response(path)
 
 # =========================================================
 # BACKUP RESTORE, STORAGE CLEANER & TUNING ROUTES
@@ -2096,7 +2267,8 @@ async def websocket_endpoint(websocket: WebSocket):
         return
     await websocket.accept()
     # Token usato per entrare: se il PIN cambia, la connessione si chiude (_close_revoked_websockets)
-    websocket.state.auth_token = None if pin_not_needed else token
+    websocket.state.auth_token = None if is_local else token
+    websocket.state.lan_without_pin = pin_not_needed and not is_local
     websocket.state.internet = internet
     active_websockets.append(websocket)
     try:
@@ -2108,7 +2280,10 @@ async def websocket_endpoint(websocket: WebSocket):
         recent_chat = list(manager.chat_messages)[-30:]
         recent_errors = list(manager.errors_list)[-30:]
 
-        net_payload = build_network_payload()
+        # In un thread anche questi: aspettano la ricerca del router (3 s e più) o la lettura di uno ZIP grande e qui
+        # fermavano pannello, app e accesso da internet tutti insieme
+        net_payload = await asyncio.to_thread(build_network_payload)
+        backup_status = await asyncio.to_thread(backup_mgr.get_status)
         await _send_ws(websocket, {
             "type": "init",
             "data": initial_status,
@@ -2118,10 +2293,10 @@ async def websocket_endpoint(websocket: WebSocket):
             "errors": recent_errors,
             "network": net_payload,
             "remote": net_payload.get("remote", {}),
-            "backup": backup_mgr.get_status()
+            "backup": backup_status
         })
         while True:
-            data = await websocket.receive_json()
+            data = clean_text(await websocket.receive_json())
             action = data.get("action")
             if action == "command":
                 cmd = data.get("command", "")
@@ -2140,14 +2315,14 @@ async def websocket_endpoint(websocket: WebSocket):
                         await _send_ws(websocket, {"type": "toast_error", "message": res.get("message")})
             elif action == "postpone":
                 mins = data.get("minutes", 30)
-                manager.postpone_scheduled_restart(mins)
+                await asyncio.to_thread(manager.postpone_scheduled_restart, mins)
             elif action == "backup_start":
-                is_stopped = server_fully_stopped()
-                res = backup_mgr.start_backup(is_server_stopped=is_stopped)
+                is_stopped = await asyncio.to_thread(server_fully_stopped)
+                res = await asyncio.to_thread(backup_mgr.start_backup, is_server_stopped=is_stopped)
                 if res.get("status") == "error":
                     await _send_ws(websocket, {"type": "toast_error", "message": res.get("message")})
             elif action == "backup_cancel":
-                backup_mgr.cancel_backup()
+                await asyncio.to_thread(backup_mgr.cancel_backup)
             elif action == "ping":
                 await _send_ws(websocket, {"type": "pong"})
     except WebSocketDisconnect:
@@ -2211,20 +2386,29 @@ class SaveConfigFileRequest(BaseModel):
     rel_path: Optional[str] = None
     path: Optional[str] = None
     content: str
+    instance_id: Optional[str] = None   # server attivo quando il file è stato aperto (i pannelli vecchi non lo mandano)
 
 class RestoreConfigFileRequest(BaseModel):
     rel_path: Optional[str] = None
     path: Optional[str] = None
+    instance_id: Optional[str] = None
+
+INSTANCE_CHANGED_MSG = "Il server attivo è cambiato: ricarica la pagina prima di salvare."
+
+def _require_same_instance(instance_id: Optional[str]):
+    """Il file è stato aperto quando era attivo un altro server: prima si salvava nel server scelto nel frattempo."""
+    if instance_id and instance_id != instance_manager.get_active_instance().get("id"):
+        raise HTTPException(status_code=409, detail=INSTANCE_CHANGED_MSG)
 
 @app.post("/api/eco-mode")
 def api_set_eco_mode(req: EcoModeRequest, request: Request):
     verify_admin_access(request)
-    return manager.set_eco_mode(req.enabled, req.minutes)
+    return _require_saved(manager.set_eco_mode(req.enabled, req.minutes))
 
 @app.post("/api/anti-lag")
 def api_set_anti_lag(req: AntiLagRequest, request: Request):
     verify_admin_access(request)
-    return manager.set_anti_lag(req.enabled, req.auto_clean)
+    return _require_saved(manager.set_anti_lag(req.enabled, req.auto_clean))
 
 @app.get("/api/config-files")
 def api_list_config_files(request: Request):
@@ -2239,6 +2423,7 @@ def api_read_config_file(path: str, request: Request):
 @app.post("/api/config-file")
 def api_save_config_file(req: SaveConfigFileRequest, request: Request):
     verify_admin_access(request)
+    _require_same_instance(req.instance_id)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     target_path = req.rel_path or req.path or ""
@@ -2264,6 +2449,7 @@ def api_save_config_file(req: SaveConfigFileRequest, request: Request):
 @app.post("/api/config-file/restore")
 def api_restore_config_file(req: RestoreConfigFileRequest, request: Request):
     verify_admin_access(request)
+    _require_same_instance(req.instance_id)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     target_path = req.rel_path or req.path or ""

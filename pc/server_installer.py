@@ -10,6 +10,7 @@ import re
 import json
 import time
 import shutil
+import urllib.error
 import urllib.request
 import subprocess
 import threading
@@ -29,7 +30,7 @@ MOJANG_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v
 FALLBACK_NEOFORGE_VERSIONS = [
     {"mc": "26.3", "mc_version": "26.3", "neoforge_version": "26.3.0.95", "label": "Minecraft 26.3 (NeoForge 26.3.0.95) [Ultima NeoForge]", "recommended": True, "type": "release"},
     {"mc": "26.2", "mc_version": "26.2", "neoforge_version": "26.2.0.93", "label": "Minecraft 26.2 (NeoForge 26.2.0.93)", "recommended": False, "type": "release"},
-    {"mc": "26.1", "mc_version": "26.1", "neoforge_version": "26.1.2.122", "label": "Minecraft 26.1 (NeoForge 26.1.2.122)", "recommended": False, "type": "release"},
+    {"mc": "26.1.2", "mc_version": "26.1.2", "neoforge_version": "26.1.2.122", "label": "Minecraft 26.1.2 (NeoForge 26.1.2.122)", "recommended": False, "type": "release"},
     {"mc": "1.21.11", "mc_version": "1.21.11", "neoforge_version": "21.11.48", "label": "Minecraft 1.21.11 (NeoForge 21.11.48)", "recommended": False, "type": "release"},
     {"mc": "1.21.4", "mc_version": "1.21.4", "neoforge_version": "21.4.161", "label": "Minecraft 1.21.4 (NeoForge 21.4.161) ⭐ [Release 1.21]", "recommended": True, "type": "release"},
     {"mc": "1.21.1", "mc_version": "1.21.1", "neoforge_version": "21.1.264", "label": "Minecraft 1.21.1 (NeoForge 21.1.264) [Recente Stabile / Consigliata]", "recommended": True, "type": "release"},
@@ -130,6 +131,20 @@ def forge_needs_java8(mc_version: str) -> bool:
     return bool(m) and int(m.group(1)) <= 12
 
 
+# Paper fino alla 1.17.1 si chiude subito con una Java più recente di quella indicata ("Unsupported Java detected...
+# Only up to Java 16 is supported"): limiti presi dal codice di Paper (minore di Minecraft -> Java massima).
+# Dalla 1.18.2 Paper ha tolto il limite; per la 1.14 non è confermato, quindi non si blocca nulla
+PAPER_MAX_JAVA = {13: 13, 15: 14, 16: 16, 17: 17}
+PAPER_JAVA_TOO_NEW_MSG = ("Paper {0} funziona al massimo con Java {1}, ma sul PC c'è Java {2}: installa Java {1} (per esempio da "
+                          "adoptium.net) e impostala come Java del PC, oppure scegli una versione di Minecraft più recente.")
+
+
+def paper_max_java(mc_version: str) -> Optional[int]:
+    """Java più recente accettata da Paper per questa versione di Minecraft; None se non c'è un limite noto."""
+    m = re.match(r"^1\.(\d+)(?!\d)", str(mc_version or "").strip())
+    return PAPER_MAX_JAVA.get(int(m.group(1))) if m else None
+
+
 def folder_has_world(target_dir: str) -> bool:
     """La cartella contiene già un mondo di Minecraft (level.dat in una sua sottocartella, es. world/). Installarci un
     nuovo server riscriveva server.properties, run.bat e server.jar, e il mondo partiva con un'altra versione."""
@@ -166,11 +181,28 @@ class ForgeServerInstaller:
         self.CACHE_TTL: int = 900  # 15 minutes TTL before automatic cache refresh
         self._cache_timestamps: Dict[str, float] = {}
         self._known_versions_set: Dict[str, set] = {}
+        # Tipi di server il cui elenco è quello di riserva del programma (fonte ufficiale mai raggiunta)
+        self._offline_lists: set = set()
         self._cached_forge_versions: Optional[List[Dict[str, Any]]] = None
         self._cached_neoforge_versions: Optional[List[Dict[str, Any]]] = None
         self._cached_vanilla_versions: Optional[List[Dict[str, Any]]] = None
         self._cached_paper_versions: Optional[List[Dict[str, Any]]] = None
         self._cached_fabric_versions: Optional[List[Dict[str, Any]]] = None
+
+    def _versions_loaded(self, loader: str, now: float):
+        self._cache_timestamps[loader] = now
+        self._offline_lists.discard(loader)
+
+    def _versions_unreachable(self, loader: str, cached: Optional[List[Dict[str, Any]]],
+                              fallback: List[Dict[str, Any]], now: float) -> List[Dict[str, Any]]:
+        """Fonte ufficiale non raggiungibile: resta l'elenco scaricato prima, se c'è. Prima lo sostituiva sempre quello
+        di riserva (una decina di versioni) e, tornata la rete, tutte le altre risultavano "nuove versioni"."""
+        if cached and loader not in self._offline_lists:
+            self._cache_timestamps[loader] = now
+            return cached
+        self._offline_lists.add(loader)
+        self._cache_timestamps[loader] = now - self.CACHE_TTL + 60   # elenco ridotto: si riprova dopo un minuto
+        return fallback
 
     def get_forge_versions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Queries official Forge promotions API and returns ALL available MC versions with Forge builds."""
@@ -185,7 +217,9 @@ class ForgeServerInstaller:
                 promos = data.get("promos", {})
                 
                 # Extract all unique MC versions without any prefix restriction
+                # Prima della 1.5.2 Forge non ha un installer per il server: si vedevano nell'elenco e davano errore 404
                 raw_mc_set = set(k.split("-")[0] for k in promos.keys() if k)
+                raw_mc_set = {mc for mc in raw_mc_set if parse_mc_version(mc)[0] >= [1, 5, 2]}
                 mc_versions = sorted(list(raw_mc_set), key=parse_mc_version, reverse=True)
 
                 version_list = []
@@ -214,7 +248,7 @@ class ForgeServerInstaller:
 
                 if version_list:
                     self._cached_forge_versions = version_list
-                    self._cache_timestamps["forge"] = now
+                    self._versions_loaded("forge", now)
                     return version_list
         except Exception as e:
             print(f"[ServerInstaller] Notice fetching Forge promos: {e}")
@@ -225,9 +259,8 @@ class ForgeServerInstaller:
             item["mc_version"] = fb["mc"]
             item["forge_version"] = fb["forge"]
             fallback.append(item)
-        self._cached_forge_versions = fallback
-        self._cache_timestamps["forge"] = now
-        return fallback
+        self._cached_forge_versions = self._versions_unreachable("forge", self._cached_forge_versions, fallback, now)
+        return self._cached_forge_versions
 
     def get_neoforge_versions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Queries official NeoForge Maven metadata and returns ALL available MC versions with latest NeoForge builds."""
@@ -243,28 +276,14 @@ class ForgeServerInstaller:
 
             raw_versions = [v.text.strip() for v in tree.findall(".//version") if v.text]
 
-            def map_nf_to_mc(v: str) -> str:
-                if v.startswith("1.20.1"):
-                    return "1.20.1"
-                parts = v.split(".")
-                if len(parts) >= 2:
-                    major = parts[0]
-                    minor = parts[1]
-                    if major == "20":
-                        return f"1.20.{minor}"
-                    elif major == "21":
-                        if minor == "0":
-                            return "1.21"
-                        return f"1.21.{minor}"
-                    elif major.isdigit() and int(major) >= 26:
-                        return f"{major}.{minor}"
-                    return f"{major}.{minor}"
-                return v
+            # Stessa regola del riconoscimento dei server. Prima dalla 26 in poi contavano solo i primi due numeri:
+            # scegliendo 26.1 si installava la 26.1.2, che non accetta i giocatori con la 26.1 e cerca le mod sbagliate
+            from instance_manager import neoforge_to_mc_version
 
             mc_groups = {}
             for v in raw_versions:
-                mc = map_nf_to_mc(v)
-                if mc.startswith("0."):
+                mc = "" if v.startswith("0.") else neoforge_to_mc_version(v)
+                if not mc:
                     continue
                 if mc not in mc_groups:
                     mc_groups[mc] = []
@@ -318,7 +337,7 @@ class ForgeServerInstaller:
 
             if v_list:
                 self._cached_neoforge_versions = v_list
-                self._cache_timestamps["neoforge"] = now
+                self._versions_loaded("neoforge", now)
                 return v_list
         except Exception as e:
             print(f"[ServerInstaller] Notice fetching NeoForge versions: {e}")
@@ -328,9 +347,8 @@ class ForgeServerInstaller:
             item = dict(fb)
             item["version"] = fb["neoforge_version"]
             fallback.append(item)
-        self._cached_neoforge_versions = fallback
-        self._cache_timestamps["neoforge"] = now
-        return fallback
+        self._cached_neoforge_versions = self._versions_unreachable("neoforge", self._cached_neoforge_versions, fallback, now)
+        return self._cached_neoforge_versions
 
     def get_vanilla_versions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Queries official Mojang version manifest and returns ALL available Vanilla releases and snapshots."""
@@ -393,7 +411,7 @@ class ForgeServerInstaller:
 
                 if v_list:
                     self._cached_vanilla_versions = v_list
-                    self._cache_timestamps["vanilla"] = now
+                    self._versions_loaded("vanilla", now)
                     return v_list
         except Exception as e:
             print(f"[ServerInstaller] Notice fetching Vanilla versions: {e}")
@@ -403,9 +421,8 @@ class ForgeServerInstaller:
             item = dict(fb)
             item["mc_version"] = fb["mc"]
             fallback.append(item)
-        self._cached_vanilla_versions = fallback
-        self._cache_timestamps["vanilla"] = now
-        return fallback
+        self._cached_vanilla_versions = self._versions_unreachable("vanilla", self._cached_vanilla_versions, fallback, now)
+        return self._cached_vanilla_versions
 
     def get_paper_versions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Queries PaperMC Fill v3 API and returns ALL available Paper releases and pre-releases/RCs sorted chronologically."""
@@ -465,7 +482,7 @@ class ForgeServerInstaller:
 
                 if v_list:
                     self._cached_paper_versions = v_list
-                    self._cache_timestamps["paper"] = now
+                    self._versions_loaded("paper", now)
                     return v_list
         except Exception as e:
             print(f"[ServerInstaller] Notice fetching Paper versions: {e}")
@@ -475,9 +492,8 @@ class ForgeServerInstaller:
             item = dict(fb)
             item["mc_version"] = fb["mc"]
             fallback.append(item)
-        self._cached_paper_versions = fallback
-        self._cache_timestamps["paper"] = now
-        return fallback
+        self._cached_paper_versions = self._versions_unreachable("paper", self._cached_paper_versions, fallback, now)
+        return self._cached_paper_versions
 
     def get_fabric_versions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Queries official Fabric Meta API and returns ALL supported Minecraft versions (stable and snapshots)."""
@@ -529,7 +545,7 @@ class ForgeServerInstaller:
 
                 if v_list:
                     self._cached_fabric_versions = v_list
-                    self._cache_timestamps["fabric"] = now
+                    self._versions_loaded("fabric", now)
                     return v_list
         except Exception as e:
             print(f"[ServerInstaller] Notice fetching Fabric versions: {e}")
@@ -539,9 +555,8 @@ class ForgeServerInstaller:
             item = dict(fb)
             item["mc_version"] = fb["mc"]
             fallback.append(item)
-        self._cached_fabric_versions = fallback
-        self._cache_timestamps["fabric"] = now
-        return fallback
+        self._cached_fabric_versions = self._versions_unreachable("fabric", self._cached_fabric_versions, fallback, now)
+        return self._cached_fabric_versions
 
     # ---- Download e controlli comuni ----
     def _download(self, url: str, dest: str, pct_from: int, pct_to: int, hashes: Optional[Dict[str, str]] = None,
@@ -709,6 +724,8 @@ class ForgeServerInstaller:
 
         new_versions = []
         for loader_name, versions in loaders.items():
+            if loader_name in self._offline_lists:
+                continue   # elenco di riserva: non dice quali versioni esistono davvero
             current_keys = set()
             for item in versions:
                 k = item.get("mc_version") or item.get("mc")
@@ -873,6 +890,10 @@ class ForgeServerInstaller:
             if server_type == "forge" and forge_needs_java8(mc_version) and have > 8:
                 # Prima l'installazione riusciva e il server andava in crash a ogni avvio (ClassCastException)
                 raise RuntimeError(JAVA8_ONLY_INSTALL_MSG.format(mc_version, have))
+            max_java = paper_max_java(mc_version) if server_type == "paper" else None
+            if max_java and have > max_java:
+                # Prima l'installazione riusciva e Paper si chiudeva subito a ogni avvio
+                raise RuntimeError(PAPER_JAVA_TOO_NEW_MSG.format(mc_version, max_java, have))
             self._append_log(f"[OK] Java {have} (richiesta Java {need} o più recente).")
             if server_type == "fabric":
                 self._install_fabric(target_dir, mc_version, ram_gb, port, server_manager)
@@ -1239,6 +1260,24 @@ class ForgeServerInstaller:
     # =========================================================
     # 4. FORGE SERVER INSTALLER
     # =========================================================
+    def _download_forge_installer(self, target_dir: str, mc_version: str, forge_build: str) -> str:
+        """Scarica l'installer di Forge e ne restituisce il percorso. Alcune versioni vecchie (1.7.2, 1.7.10, 1.8.9,
+        1.9.4, 1.10) hanno sul sito di Forge un altro pezzo in fondo al nome: prima davano sempre errore 404."""
+        base = f"{mc_version}-{forge_build}"
+        suffix = {"1.7.2": "mc172", "1.10": "1.10.0"}.get(mc_version, mc_version)
+        names = [base, f"{base}-{suffix}"]
+        for name in names:
+            installer_filename = f"forge-{name}-installer.jar"
+            installer_url = f"https://maven.minecraftforge.net/net/minecraftforge/forge/{name}/{installer_filename}"
+            installer_jar = os.path.join(target_dir, installer_filename)
+            self._append_log(f"Download da: {installer_url}")
+            try:
+                self._download(installer_url, installer_jar, 15, 30, hashes=self._maven_hashes(installer_url), timeout=30)
+                return installer_jar
+            except urllib.error.HTTPError as e:
+                if e.code != 404 or name == names[-1]:
+                    raise
+
     def _install_forge(self, target_dir: str, mc_version: str, ram_gb: int, port: int, server_manager):
         # Step 0: Resolve Forge build
         forge_build = None
@@ -1273,12 +1312,7 @@ class ForgeServerInstaller:
             self.step_text = f"Download Installer Forge {mc_version}-{forge_build}..."
             self.progress_pct = 15
 
-        installer_filename = f"forge-{mc_version}-{forge_build}-installer.jar"
-        installer_url = f"https://maven.minecraftforge.net/net/minecraftforge/forge/{mc_version}-{forge_build}/{installer_filename}"
-        installer_jar = os.path.join(target_dir, installer_filename)
-        self._append_log(f"Download da: {installer_url}")
-        
-        self._download(installer_url, installer_jar, 15, 30, hashes=self._maven_hashes(installer_url), timeout=30)
+        installer_jar = self._download_forge_installer(target_dir, mc_version, forge_build)
 
         self._append_log(f"[OK] Download completato ({os.path.getsize(installer_jar)} bytes).")
 
@@ -1379,10 +1413,10 @@ class ForgeServerInstaller:
 
         legacy_jar = None
         if not os.path.exists(win_args_full):
-            for f in os.listdir(target_dir):
-                if f.startswith("forge-") and f.endswith(".jar") and "-installer" not in f:
-                    legacy_jar = f
-                    break
+            jars = [f for f in os.listdir(target_dir)
+                    if f.startswith("forge-") and f.endswith(".jar") and "-installer" not in f]
+            # Prima quello della build appena installata: nella cartella può essercene un altro di prima
+            legacy_jar = next((f for f in jars if forge_build in f), jars[0] if jars else None)
 
         if legacy_jar:
             launch_cmd = f"java -Xms{ram_gb}G -Xmx{ram_gb}G -jar \"{legacy_jar}\" nogui"
@@ -1555,11 +1589,18 @@ class ForgeServerInstaller:
         self._append_log(f"[OK] user_jvm_args.txt generato ({ram_gb} GB RAM con flag Aikar).")
 
         # Step 7: Locate win_args.txt or run.bat
+        # Prima la build appena installata: con una versione precedente nella stessa cartella partiva quella vecchia
         win_args_path = None
-        for root, dirs, files in os.walk(os.path.join(target_dir, "libraries")):
-            if FORGE_ARGS_FILE in files:
-                win_args_path = os.path.relpath(os.path.join(root, FORGE_ARGS_FILE), target_dir)
+        for rel_dir in (("neoforge", str(neoforge_build)), ("forge", f"1.20.1-{neoforge_build}")):
+            rel = os.path.join("libraries", "net", "neoforged", *rel_dir, FORGE_ARGS_FILE)
+            if os.path.isfile(os.path.join(target_dir, rel)):
+                win_args_path = rel
                 break
+        if not win_args_path:
+            for root, dirs, files in os.walk(os.path.join(target_dir, "libraries")):
+                if FORGE_ARGS_FILE in files:
+                    win_args_path = os.path.relpath(os.path.join(root, FORGE_ARGS_FILE), target_dir)
+                    break
 
         if win_args_path:
             launch_cmd = f"java @user_jvm_args.txt @{win_args_path} nogui"
@@ -1609,6 +1650,16 @@ class ForgeServerInstaller:
                         cfg = None
 
             if cfg is not None:
+                old_dir = cfg.get("server_dir") or ""
+                if server_manager is not None and (not old_dir or os.path.normcase(os.path.abspath(old_dir))
+                                                   != os.path.normcase(os.path.abspath(target_dir))):
+                    # Il crash del server di prima non riguarda quello nuovo: prima il nuovo risultava "CRASHED" e il
+                    # riavvio automatico poteva accenderlo (add_instance qui sotto non vede più il cambio di cartella)
+                    try:
+                        import instance_manager
+                        instance_manager._forget_crash(server_manager)
+                    except Exception as ex_crash:
+                        self._append_log(f"Notice sync: {ex_crash}")
                 cfg["server_dir"] = target_dir
                 cfg["server_run_bat"] = run_bat_path
                 cfg["server_command"] = launch_cmd

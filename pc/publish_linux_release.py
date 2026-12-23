@@ -15,7 +15,7 @@ import urllib.error
 import create_linux_package
 from pc_version import PC_BUILD, PC_VERSION, UPDATE_REPO
 from pc_updater import LINUX_MANIFEST_NAME, LINUX_TAG_PREFIX
-from publish_release import API, INTERNAL_NOTE, _request, _token
+from publish_release import API, INTERNAL_NOTE, _request, _token, remove_interrupted_draft
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PACKAGE_NAME = "voxarium-linux.tar.gz"
@@ -54,22 +54,28 @@ def main(notes: str):
         "size": len(pkg),
         "notes": notes,
     }
+    # In bozza finché non ci sono tutti i file, come publish_release.py: un'interruzione si ripara ripetendo il comando
     try:
+        remove_interrupted_draft(token, tag)
         release = _request("POST", f"{API}/repos/{UPDATE_REPO}/releases", token, json.dumps({
             "tag_name": tag,
             "name": f"Voxarium for Linux v{PC_VERSION} (Build {PC_BUILD})",
             "body": "## What's new\n\n" + notes + "\n\n---\n\n" + INSTALL_TEXT,
-            "draft": False,
+            "draft": True,
             "prerelease": False,
-            "make_latest": "false",  # "latest" resta la release Windows: i PC Windows si aggiornano da lì
         }).encode("utf-8"))
         upload_base = release["upload_url"].split("{")[0]
         _request("POST", f"{upload_base}?name={PACKAGE_NAME}", token, pkg, "application/gzip")
         _request("POST", f"{upload_base}?name={LINUX_MANIFEST_NAME}", token,
                  json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+        # "latest" resta la release Windows: i PC Windows si aggiornano da lì
+        release = _request("PATCH", f"{API}/repos/{UPDATE_REPO}/releases/{release['id']}", token,
+                           json.dumps({"draft": False, "prerelease": False, "make_latest": "false"}).encode("utf-8"))
     except urllib.error.HTTPError as e:
         sys.exit(f"ERRORE GitHub {e.code}: {e.read().decode('utf-8', 'replace')}"
                  + ("\n(Se il tag esiste già: aumentare PC_BUILD in pc_version.py)" if e.code == 422 else ""))
+    except OSError as e:
+        sys.exit(f"ERRORE di rete: {e}\nLa release {tag} è rimasta in bozza: ripetere il comando.")
     print(f"Pubblicata {tag}: {release['html_url']}")
     # La sezione Download del README pubblico deve puntare al pacchetto Linux appena pubblicato
     import publish_source

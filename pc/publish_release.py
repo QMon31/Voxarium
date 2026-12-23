@@ -70,6 +70,18 @@ def release_body(notes: str) -> str:
     return body
 
 
+def remove_interrupted_draft(token: str, tag: str):
+    """Toglie la bozza lasciata da una pubblicazione interrotta della stessa versione, così si può ripetere il comando.
+    Si ferma se la versione è già pubblicata: con lo stesso tag la nuova bozza non si potrebbe pubblicare."""
+    for rel in _request("GET", f"{API}/repos/{UPDATE_REPO}/releases?per_page=30", token) or []:
+        if rel.get("tag_name") != tag:
+            continue
+        if not rel.get("draft"):
+            sys.exit(f"ERRORE: {tag} è già pubblicata: aumentare PC_BUILD in pc_version.py")
+        _request("DELETE", f"{API}/repos/{UPDATE_REPO}/releases/{rel['id']}", token)
+        print(f"Tolta la bozza di una pubblicazione interrotta di {tag}.")
+
+
 def main(notes: str):
     notes = notes.replace(INTERNAL_NOTE, "").strip()
     token = _token()
@@ -85,21 +97,28 @@ def main(notes: str):
         "size": len(setup_bytes),
         "notes": notes,
     }
+    # Prima in bozza, pubblica solo con tutti i file caricati: pubblicandola subito diventava "latest" senza
+    # pc_version.json, e se il caricamento si interrompeva nessun PC riusciva più a cercare aggiornamenti
     try:
+        remove_interrupted_draft(token, tag)
         release = _request("POST", f"{API}/repos/{UPDATE_REPO}/releases", token, json.dumps({
             "tag_name": tag,
             "name": f"Voxarium v{PC_VERSION} (Build {PC_BUILD})",
             "body": release_body(notes),
-            "draft": False,
+            "draft": True,
             "prerelease": False,
         }).encode("utf-8"))
         upload_base = release["upload_url"].split("{")[0]
         _request("POST", f"{upload_base}?name={SETUP_NAME}", token, setup_bytes, "application/octet-stream")
         _request("POST", f"{upload_base}?name=pc_version.json", token,
                  json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+        release = _request("PATCH", f"{API}/repos/{UPDATE_REPO}/releases/{release['id']}", token,
+                           json.dumps({"draft": False, "prerelease": False, "make_latest": "true"}).encode("utf-8"))
     except urllib.error.HTTPError as e:
         sys.exit(f"ERRORE GitHub {e.code}: {e.read().decode('utf-8', 'replace')}"
                  + ("\n(Se il tag esiste già: aumentare PC_BUILD in pc_version.py)" if e.code == 422 else ""))
+    except OSError as e:
+        sys.exit(f"ERRORE di rete: {e}\nLa release {tag} è rimasta in bozza, gli altri PC non la vedono: ripetere il comando.")
     print(f"Pubblicata {tag}: {release['html_url']}")
 
 

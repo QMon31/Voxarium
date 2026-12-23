@@ -95,22 +95,17 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <!-- Lingua dell'app: sempre visibile in alto; il codice (IT, EN...) lo scrive MainActivity -->
+            <!-- Rotella: apre le impostazioni dell'app (lingua, connessione, notifiche, blocco, aggiornamenti) -->
             <Button
-                android:id="@+id/btnAppLanguage"
-                android:layout_width="40dp"
+                android:id="@+id/btnTopSettings"
+                android:layout_width="38dp"
                 android:layout_height="38dp"
                 android:layout_marginEnd="6dp"
-                android:minWidth="0dp"
-                android:minHeight="0dp"
-                android:padding="0dp"
-                android:text="IT"
-                android:tag="d:ui.lingua_dell_app_2 notr"
-                android:textAllCaps="false"
-                android:textColor="#9ccc65"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:contentDescription="Lingua dell'app"
+                android:text=""
+                android:tag="d:ui.impostazioni_app"
+                android:contentDescription="Impostazioni dell'app"
+                android:foreground="@drawable/ic_settings"
+                android:foregroundGravity="center"
                 android:background="@drawable/btn_slate" />
 
             <Button
@@ -1485,7 +1480,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- ================= SECTION 8: BACKUP & CONNESSIONE ================= -->
+    <!-- ================= SECTION 8: BACKUP E SERVER ================= -->
     <ScrollView
         android:id="@+id/viewSettings"
         android:layout_width="match_parent"
@@ -1598,183 +1593,6 @@
                     android:tag="t:ui.spazio_server_caricamento"
                     android:textColor="#9a9ca2"
                     android:textSize="11sp" />
-            </LinearLayout>
-
-            <!-- DUAL CONNECTION CARD -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@drawable/card_bg"
-                android:orientation="vertical"
-                android:padding="16dp"
-                android:layout_marginBottom="12dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Connessione"
-                    android:tag="t:ui.connessione"
-                    android:textColor="#9a9ca2"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:text="Indirizzo in casa (Wi-Fi):"
-                    android:tag="t:ui.indirizzo_casa_wi_fi"
-                    android:textColor="#9a9ca2"
-                    android:textSize="11sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="horizontal">
-                    <EditText
-                        android:id="@+id/edtLocalUrl"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/edit_text_bg"
-                        android:hint="http://192.168.x.x:8080"
-                        android:tag="notr"
-                        android:textColor="#f4f4f5"
-                        android:textColorHint="#8a8c92"
-                        android:textSize="12sp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp" />
-                    <Button
-                        android:id="@+id/btnTestLocal"
-                        android:layout_width="60dp"
-                        android:layout_height="40dp"
-                        android:layout_marginStart="4dp"
-                        android:background="@drawable/btn_slate"
-                        android:text="Test"
-                        android:tag="t:ui.test"
-                        android:textColor="#c4c4c8"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Indirizzo da internet:"
-                    android:tag="t:ui.indirizzo_internet"
-                    android:textColor="#9a9ca2"
-                    android:textSize="11sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="horizontal">
-                    <EditText
-                        android:id="@+id/edtRemoteUrl"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/edit_text_bg"
-                        android:hint="https://IP-pubblico:8443"
-                        android:tag="h:ui.esempio_indirizzo_internet"
-                        android:textColor="#f4f4f5"
-                        android:textColorHint="#8a8c92"
-                        android:textSize="12sp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp" />
-                    <Button
-                        android:id="@+id/btnTestRemote"
-                        android:layout_width="60dp"
-                        android:layout_height="40dp"
-                        android:layout_marginStart="4dp"
-                        android:background="@drawable/btn_slate"
-                        android:text="Test"
-                        android:tag="t:ui.test"
-                        android:textColor="#c4c4c8"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <!-- MODALITA ROUTING -->
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Modalità connessione:"
-                    android:tag="t:ui.modalita_connessione"
-                    android:textColor="#9a9ca2"
-                    android:textSize="11sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="horizontal">
-                    <Button android:id="@+id/btnModeAuto" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_blue" android:text="Auto" android:tag="notr" android:textColor="#f4f4f5" android:textSize="11sp" />
-                    <Button android:id="@+id/btnModeLocalOnly" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_slate" android:text="Wi-Fi" android:tag="notr" android:textColor="#c4c4c8" android:textSize="11sp" />
-                    <Button android:id="@+id/btnModeRemoteOnly" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:background="@drawable/btn_slate" android:text="Internet" android:tag="t:ui.internet" android:textColor="#c4c4c8" android:textSize="11sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="PIN del PC:"
-                    android:tag="t:ui.pin_pc"
-                    android:textColor="#9a9ca2"
-                    android:textSize="11sp" />
-
-                <EditText
-                    android:id="@+id/edtAdminPin"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="4dp"
-                    android:background="@drawable/edit_text_bg"
-                    android:hint="PIN impostato sul PC"
-                    android:tag="h:ui.pin_impostato_sul_pc"
-                    android:inputType="numberPassword"
-                    android:paddingStart="10dp"
-                    android:paddingEnd="10dp"
-                    android:textColor="#f4f4f5"
-                    android:textColorHint="#8a8c92"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btnSaveConnection"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="14dp"
-                    android:background="@drawable/btn_blue"
-                    android:text="Salva impostazioni connessione"
-                    android:tag="t:ui.salva_impostazioni_connessione"
-                    android:textColor="#f4f4f5"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <Button
-                    android:id="@+id/btnTestPushNotification"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/btn_slate"
-                    android:text="Invia una notifica di prova"
-                    android:tag="t:ui.invia_notifica_prova"
-                    android:textColor="#9ccc65"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <Button
-                    android:id="@+id/btnSyncNtfyConnection"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/btn_purple"
-                    android:text="Aggiorna indirizzi dalle notifiche"
-                    android:tag="t:ui.aggiorna_indirizzi_dalle_notifiche"
-                    android:textColor="#f4f4f5"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
             </LinearLayout>
 
             <!-- JVM RAM & PERFORMANCE TUNING CARD -->
@@ -2045,6 +1863,286 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- ================= SECTION 9: IMPOSTAZIONI DELL'APP (rotella in alto) ================= -->
+    <ScrollView
+        android:id="@+id/viewAppSettings"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_below="@+id/topBar"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <!-- LANGUAGE CARD -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/card_bg"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="16dp"
+                android:layout_marginBottom="12dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Lingua dell'app"
+                    android:tag="t:ui.lingua_dell_app_2"
+                    android:textColor="#9a9ca2"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <!-- Il codice (IT, EN...) lo scrive MainActivity; il tocco apre la scelta della lingua -->
+                <Button
+                    android:id="@+id/btnAppLanguage"
+                    android:layout_width="64dp"
+                    android:layout_height="38dp"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:padding="0dp"
+                    android:text="IT"
+                    android:tag="d:ui.lingua_dell_app_2 notr"
+                    android:textAllCaps="false"
+                    android:textColor="#9ccc65"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:contentDescription="Lingua dell'app"
+                    android:background="@drawable/btn_slate" />
+            </LinearLayout>
+
+            <!-- DUAL CONNECTION CARD -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/card_bg"
+                android:orientation="vertical"
+                android:padding="16dp"
+                android:layout_marginBottom="12dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Connessione"
+                    android:tag="t:ui.connessione"
+                    android:textColor="#9a9ca2"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="Indirizzo in casa (Wi-Fi):"
+                    android:tag="t:ui.indirizzo_casa_wi_fi"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+                    <EditText
+                        android:id="@+id/edtLocalUrl"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/edit_text_bg"
+                        android:hint="http://192.168.x.x:8080"
+                        android:tag="notr"
+                        android:textColor="#f4f4f5"
+                        android:textColorHint="#8a8c92"
+                        android:textSize="12sp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp" />
+                    <Button
+                        android:id="@+id/btnTestLocal"
+                        android:layout_width="60dp"
+                        android:layout_height="40dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/btn_slate"
+                        android:text="Test"
+                        android:tag="t:ui.test"
+                        android:textColor="#c4c4c8"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Indirizzo da internet:"
+                    android:tag="t:ui.indirizzo_internet"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+                    <EditText
+                        android:id="@+id/edtRemoteUrl"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/edit_text_bg"
+                        android:hint="https://IP-pubblico:8443"
+                        android:tag="h:ui.esempio_indirizzo_internet"
+                        android:textColor="#f4f4f5"
+                        android:textColorHint="#8a8c92"
+                        android:textSize="12sp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp" />
+                    <Button
+                        android:id="@+id/btnTestRemote"
+                        android:layout_width="60dp"
+                        android:layout_height="40dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/btn_slate"
+                        android:text="Test"
+                        android:tag="t:ui.test"
+                        android:textColor="#c4c4c8"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <!-- MODALITA ROUTING -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Modalità connessione:"
+                    android:tag="t:ui.modalita_connessione"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+                    <Button android:id="@+id/btnModeAuto" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_blue" android:text="Auto" android:tag="notr" android:textColor="#f4f4f5" android:textSize="11sp" />
+                    <Button android:id="@+id/btnModeLocalOnly" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_slate" android:text="Wi-Fi" android:tag="notr" android:textColor="#c4c4c8" android:textSize="11sp" />
+                    <Button android:id="@+id/btnModeRemoteOnly" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:background="@drawable/btn_slate" android:text="Internet" android:tag="t:ui.internet" android:textColor="#c4c4c8" android:textSize="11sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="PIN del PC:"
+                    android:tag="t:ui.pin_pc"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+
+                <EditText
+                    android:id="@+id/edtAdminPin"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@drawable/edit_text_bg"
+                    android:hint="PIN impostato sul PC"
+                    android:tag="h:ui.pin_impostato_sul_pc"
+                    android:inputType="numberPassword"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:textColor="#f4f4f5"
+                    android:textColorHint="#8a8c92"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSaveConnection"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="14dp"
+                    android:background="@drawable/btn_blue"
+                    android:text="Salva impostazioni connessione"
+                    android:tag="t:ui.salva_impostazioni_connessione"
+                    android:textColor="#f4f4f5"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnTestPushNotification"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/btn_slate"
+                    android:text="Invia una notifica di prova"
+                    android:tag="t:ui.invia_notifica_prova"
+                    android:textColor="#9ccc65"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnSyncNtfyConnection"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/btn_purple"
+                    android:text="Aggiorna indirizzi dalle notifiche"
+                    android:tag="t:ui.aggiorna_indirizzi_dalle_notifiche"
+                    android:textColor="#f4f4f5"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- BATTERY SAVER & NOTIFICATIONS CARD -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/card_bg"
+                android:orientation="vertical"
+                android:padding="16dp"
+                android:layout_marginBottom="12dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Notifiche &amp; risparmio batteria"
+                    android:tag="t:ui.risparmio_batteria_notifiche"
+                    android:textColor="#9a9ca2"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="Monitoraggio in background:"
+                    android:tag="t:ui.profilo_monitoraggio_background"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal">
+                    <Button android:id="@+id/btnMonitorEco" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_blue" android:text="Eco" android:tag="t:ui.batteria_eco" android:textColor="#f4f4f5" android:textSize="11sp" />
+                    <Button android:id="@+id/btnMonitorSmart" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/btn_slate" android:text="Smart" android:tag="notr" android:textColor="#c4c4c8" android:textSize="11sp" />
+                    <Button android:id="@+id/btnMonitorLive" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:background="@drawable/btn_slate" android:text="24/7" android:tag="notr" android:textColor="#c4c4c8" android:textSize="11sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtMonitorModeDesc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text=""
+                    android:tag="notr"
+                    android:textColor="#9a9ca2"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
             <!-- SECURITY & OTA UPDATES CARD -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -2064,7 +2162,7 @@
                     android:textSize="13sp"
                     android:textStyle="bold" />
 
-<CheckBox
+                <CheckBox
                     android:id="@+id/chkBiometric"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"

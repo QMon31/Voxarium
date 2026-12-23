@@ -259,6 +259,9 @@ def api_batch_toggle_mods(req: ModBatchToggleRequest, request: Request):
                     else:
                         errors.append(f"{fname}: {e}")
 
+    if modified > 0:
+        modrinth_store.invalidate_updates_cache(get_server_dir_path())
+
     return {
         "status": "success",
         "action": req.action,
@@ -293,6 +296,7 @@ def api_toggle_mod(req: ModActionRequest, request: Request):
 
     try:
         os.rename(file_path, new_path)
+        modrinth_store.invalidate_updates_cache(get_server_dir_path())
         is_now_enabled = new_name.lower().endswith(".jar")
         return {"status": "success", "new_filename": new_name, "enabled": is_now_enabled}
     except Exception as e:
@@ -327,6 +331,7 @@ async def api_upload_mod_file(request: Request, name: str):
                     os.remove(part_path)
                 except OSError:
                     pass
+        modrinth_store.invalidate_updates_cache(get_server_dir_path())
         return {"status": "success", "filename": clean_name, "size": size}
     except HTTPException:
         raise
@@ -347,6 +352,7 @@ def api_delete_mod(req: ModActionRequest, request: Request):
         
     try:
         os.remove(file_path)
+        modrinth_store.invalidate_updates_cache(get_server_dir_path())
         return {"status": "success", "filename": clean_name}
     except Exception as e:
         if isinstance(e, PermissionError) or "used by another process" in str(e).lower() or "[WinError 32]" in str(e):

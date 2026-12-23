@@ -2595,6 +2595,45 @@ class SettingsDirAndInterruptedRestoreTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 400)
                 self.assertFalse(start.called)
 
+    def test_settings_not_written_are_not_reported_as_saved(self):
+        """Disco pieno: prima "Salvato", e al riavvio tornava il PIN di prima."""
+        import app as app_mod
+        from fastapi import HTTPException
+        req = types.SimpleNamespace(headers={}, client=types.SimpleNamespace(host="127.0.0.1"))
+        with mock.patch.object(app_mod.manager, "config", {**app_mod.manager.config, "server_dir": ""}), \
+                mock.patch.object(app_mod, "verify_admin_access"), \
+                mock.patch("server_manager.write_json_atomic", side_effect=OSError(28, "pieno")):
+            self.assertFalse(app_mod.manager.save_config())
+            with self.assertRaises(HTTPException) as cm:
+                app_mod.update_config(app_mod.ConfigUpdateRequest(crash_retry_delay_seconds=20), req)
+        self.assertEqual(cm.exception.status_code, 507)
+
+    def test_automatic_modes_not_written_are_reported(self):
+        """Eco, Anti-Lag, riavvio programmato e su crash (pannello e app): stesso avviso a disco pieno."""
+        import app as app_mod
+        from fastapi import HTTPException
+        m = app_mod.manager
+        calls = [lambda: app_mod.api_set_eco_mode(app_mod.EcoModeRequest(enabled=False, minutes=30), None),
+                 lambda: app_mod.api_set_anti_lag(app_mod.AntiLagRequest(enabled=False, auto_clean=True), None),
+                 lambda: app_mod.toggle_timer(app_mod.ToggleRequest(enabled=False), None),
+                 lambda: app_mod.toggle_crash(app_mod.ToggleRequest(enabled=False), None)]
+        keep = {k: getattr(m, k) for k in ("eco_mode_enabled", "eco_mode_minutes", "anti_lag_enabled",
+                                           "anti_lag_auto_clean", "scheduled_enabled", "auto_restart_on_crash")}
+        try:
+            with mock.patch.object(m, "config", dict(m.config)), mock.patch.object(app_mod, "verify_admin_access"), \
+                    mock.patch.object(app_mod, "_broadcast_status_now"), \
+                    mock.patch("server_manager.write_json_atomic") as write:
+                for call in calls:
+                    write.side_effect = None
+                    self.assertEqual(call()["status"], "success")
+                    write.side_effect = OSError(28, "pieno")
+                    with self.assertRaises(HTTPException) as cm:
+                        call()
+                    self.assertEqual(cm.exception.status_code, 507)
+        finally:
+            for k, v in keep.items():
+                setattr(m, k, v)
+
     def test_old_minecraft_port_closed_on_router_after_restart(self):
         import app as app_mod
         import upnp_manager

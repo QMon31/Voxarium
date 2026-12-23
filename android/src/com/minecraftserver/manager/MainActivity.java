@@ -58,8 +58,8 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity implements View.OnClickListener {
 
-    public static final int CURRENT_VERSION_CODE = 118;
-    public static final String CURRENT_VERSION_NAME = "4.13.12";
+    public static final int CURRENT_VERSION_CODE = 124;
+    public static final String CURRENT_VERSION_NAME = "4.14.0";
 
     private int dpToPx(int dp) {
         return Math.round(dp * getResources().getDisplayMetrics().density);
@@ -85,7 +85,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private static final String CHANNEL_UPDATES = ServerMonitorService.CHANNEL_UPDATES;
 
     // Header Widgets
-    private Button btnToggleDrawer, btnTopHome, btnTopRefresh;
+    private Button btnToggleDrawer, btnTopHome, btnTopRefresh, btnTopSettings;
     private TextView txtHeaderTitle, txtHeaderSubtitle, pillServerStatus, pillRouteStatus;
 
     // Navigation Drawer
@@ -98,7 +98,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     // 9 Content Views
     private View viewDashboard, viewPlayers, viewGameRules, viewProperties;
-    private View viewConsole, viewAutoRestart, viewErrors, viewChat, viewSettings;
+    private View viewConsole, viewAutoRestart, viewErrors, viewChat, viewSettings, viewAppSettings;
 
     // Dashboard Widgets
     private TextView pillServerStatus2, txtMainStatus, txtServerAddress, txtUptime, pillTps;
@@ -160,6 +160,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
     // Settings & Backup Widgets
     private EditText edtLocalUrl, edtRemoteUrl, edtAdminPin;
     private Button btnTestLocal, btnTestRemote, btnModeAuto, btnModeLocalOnly, btnModeRemoteOnly, btnSaveConnection, btnSyncNtfyConnection, btnTestPushNotification;
+    private Button btnMonitorEco, btnMonitorSmart, btnMonitorLive;
+    private TextView txtMonitorModeDesc;
     private BroadcastReceiver mUrlUpdateReceiver;
     private ConnectivityManager.NetworkCallback mNetworkCallback;
     private TextView txtBackupStatusBadge, txtBackupInfo, txtAppVersionStatus;
@@ -204,6 +206,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private String mRemoteUrl = DEFAULT_REMOTE_URL;
     private int mConnMode = 0; // 0=Auto, 1=Local, 2=Remote
     private String mAdminPin = "";
+    private String mAuthLockedBase = "";   // indirizzo bloccato: da internet può durare un'ora, ma in casa il PIN funziona
     private long mAuthLockedUntil = 0;   // il PC ha bloccato i tentativi (troppi PIN errati): niente login fino ad allora
     // Un solo accesso con il PIN alla volta: all'avvio più richieste rifiutate insieme facevano partire più tentativi
     // con lo stesso PIN vecchio e il PC bloccava il telefono prima ancora che si scrivesse il PIN nuovo
@@ -267,7 +270,6 @@ public class MainActivity extends Activity implements View.OnClickListener {
         setupUrlUpdateReceiver();
         initNetworkRouteMonitor();
         startBackgroundMonitoringService();
-        requestIgnoreBatteryOptimizations();
 
         selectSection(0);
 
@@ -309,36 +311,31 @@ public class MainActivity extends Activity implements View.OnClickListener {
             if (targetTab == 2) {
                 selectSection(6); // Errors
             } else if (targetTab == 4) {
-                selectSection(8); // Settings
+                selectSection(9); // Impostazioni dell'app (rotella)
             }
         }
         if (intent.getBooleanExtra("check_update", false)) {
+            intent.removeExtra("check_update");   // una volta sola: non di nuovo quando la schermata si ricrea
             checkForUpdates(false);
         }
     }
 
     private void restartMonitorService() {
-        try {
-            Intent i = new Intent(this, ServerMonitorService.class);
-            i.setAction(ServerMonitorService.ACTION_RESTART);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(i);
-            } else {
-                startService(i);
-            }
-        } catch (Exception ignored) {}
+        ServerMonitorService.syncMonitoring(this, true);
     }
 
     private void startBackgroundMonitoringService() {
-        try {
-            Intent serviceIntent = new Intent(this, ServerMonitorService.class);
-            serviceIntent.setAction(ServerMonitorService.ACTION_START);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent);
-            } else {
-                startService(serviceIntent);
-            }
-        } catch (Exception ignored) {}
+        ServerMonitorService.syncMonitoring(this, false);
+        // Smart (predefinito) e 24/7 senza esclusione dall'ottimizzazione batteria: Android non lascia accendere
+        // l'ascolto con l'app chiusa. Si chiede una sola volta, dopo il collegamento al PC (prima a ogni avvio).
+        SharedPreferences p = getSharedPreferences("MinecraftControllerPrefs", MODE_PRIVATE);
+        if (ServerMonitorService.getMonitorMode(this) != ServerMonitorService.MONITOR_MODE_ECO
+                && !ServerMonitorService.getPushTopic(this).isEmpty()
+                && !ServerMonitorService.isBatteryExempt(this)
+                && !p.getBoolean("battery_exempt_asked", false)) {
+            p.edit().putBoolean("battery_exempt_asked", true).apply();
+            requestIgnoreBatteryOptimizations();
+        }
     }
 
     private void initNotificationChannels() {
@@ -368,7 +365,6 @@ public class MainActivity extends Activity implements View.OnClickListener {
              .putString(PREF_REMOTE_URL, mRemoteUrl)
              .putInt(PREF_CONN_MODE, mConnMode)
              .putString(PREF_ADMIN_PIN, mAdminPin)
-             .putBoolean(PREF_BIOMETRIC, chkBiometric != null && chkBiometric.isChecked())
              .putBoolean("is_using_remote", mIsUsingRemote)
              .apply();
     }
@@ -378,6 +374,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         btnToggleDrawer = findViewById(R.id.btnToggleDrawer);
         btnTopHome = findViewById(R.id.btnTopHome);
         btnTopRefresh = findViewById(R.id.btnTopRefresh);
+        btnTopSettings = findViewById(R.id.btnTopSettings);
         txtHeaderTitle = findViewById(R.id.txtHeaderTitle);
         txtHeaderSubtitle = findViewById(R.id.txtHeaderSubtitle);
         pillServerStatus = findViewById(R.id.pillServerStatus);
@@ -408,6 +405,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         viewErrors = findViewById(R.id.viewErrors);
         viewChat = findViewById(R.id.viewChat);
         viewSettings = findViewById(R.id.viewSettings);
+        viewAppSettings = findViewById(R.id.viewAppSettings);
 
         // Dashboard
         pillServerStatus2 = findViewById(R.id.pillServerStatus2);
@@ -521,6 +519,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
         btnSaveConnection = findViewById(R.id.btnSaveConnection);
         btnSyncNtfyConnection = findViewById(R.id.btnSyncNtfyConnection);
         btnTestPushNotification = findViewById(R.id.btnTestPushNotification);
+        btnMonitorEco = findViewById(R.id.btnMonitorEco);
+        btnMonitorSmart = findViewById(R.id.btnMonitorSmart);
+        btnMonitorLive = findViewById(R.id.btnMonitorLive);
+        txtMonitorModeDesc = findViewById(R.id.txtMonitorModeDesc);
         txtBackupStatusBadge = findViewById(R.id.txtBackupStatusBadge);
         txtBackupInfo = findViewById(R.id.txtBackupInfo);
         progBarBackup = findViewById(R.id.progBarBackup);
@@ -587,6 +589,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
 
         updateRoutePillUI();
+        updateMonitorModeUI();
     }
 
     private void setupListeners() {
@@ -595,6 +598,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         btnDrawerClose.setOnClickListener(this);
         drawerScrim.setOnClickListener(this);
         btnTopRefresh.setOnClickListener(this);
+        btnTopSettings.setOnClickListener(this);
 
         drawerItemDashboard.setOnClickListener(this);
         drawerItemPlayers.setOnClickListener(this);
@@ -684,6 +688,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (btnTestPushNotification != null) {
             btnTestPushNotification.setOnClickListener(this);
         }
+        if (btnMonitorEco != null) btnMonitorEco.setOnClickListener(this);
+        if (btnMonitorSmart != null) btnMonitorSmart.setOnClickListener(this);
+        if (btnMonitorLive != null) btnMonitorLive.setOnClickListener(this);
         btnTriggerBackup.setOnClickListener(this);
         btnRestoreBackup.setOnClickListener(this);
         btnLogFilterAll.setOnClickListener(this);
@@ -730,6 +737,23 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (btnSaveAntiLag != null) btnSaveAntiLag.setOnClickListener(this);
         if (btnOpenConfigEditor != null) btnOpenConfigEditor.setOnClickListener(this);
 
+        // Si salva appena lo si tocca: prima valeva solo premendo "Salva impostazioni connessione", in un'altra scheda,
+        // e il blocco che sembrava attivo non lo era. Con l'app bloccata non si cambia.
+        chkBiometric.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton view, boolean checked) {
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                boolean saved = prefs.getBoolean(PREF_BIOMETRIC, true);
+                if (checked == saved) return;
+                if (!mIsAuthenticated) {
+                    view.setChecked(saved);
+                    return;
+                }
+                prefs.edit().putBoolean(PREF_BIOMETRIC, checked).apply();
+                I18n.makeText(MainActivity.this, I18n.t("app.impostazioni_salvate_successo"), Toast.LENGTH_SHORT).show();
+            }
+        });
+
         btnAuthenticate.setOnClickListener(this);
         wizardBtnSaveAndConnect.setOnClickListener(this);
     }
@@ -747,6 +771,18 @@ public class MainActivity extends Activity implements View.OnClickListener {
         drawerPanel.setVisibility(View.GONE);
     }
 
+    /** Indietro: chiude il menu, poi torna alla Dashboard; da lì (e con l'app bloccata) esce come prima. */
+    @Override
+    public void onBackPressed() {
+        if (mIsAuthenticated && drawerPanel.getVisibility() == View.VISIBLE) {
+            closeDrawer();
+        } else if (mIsAuthenticated && mCurrentSectionIndex != 0) {
+            selectSection(0);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
     private void selectSection(int index) {
         mCurrentSectionIndex = index;
         closeDrawer();
@@ -760,6 +796,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
         viewErrors.setVisibility(index == 6 ? View.VISIBLE : View.GONE);
         viewChat.setVisibility(index == 7 ? View.VISIBLE : View.GONE);
         viewSettings.setVisibility(index == 8 ? View.VISIBLE : View.GONE);
+        viewAppSettings.setVisibility(index == 9 ? View.VISIBLE : View.GONE);
+        // Rotella in alto evidenziata mentre sono aperte le impostazioni dell'app (non hanno una voce nel menu)
+        btnTopSettings.setBackgroundResource(index == 9 ? R.drawable.btn_blue : R.drawable.btn_slate);
 
         // Voce attiva del menu: fondo rialzato con linea verde, testo chiaro; le altre righe piatte
         Button[] drawerItems = {drawerItemDashboard, drawerItemPlayers, drawerItemGameRules, drawerItemProperties,
@@ -814,13 +853,19 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 break;
             case 8:
                 txtHeaderTitle.setText(I18n.t("ui.backup_connessione"));
-                syncUrlsFromNtfy(false, null);
                 txtHeaderSubtitle.setText(I18n.t("app.copie_mondo_indirizzi"));
-                fetchTunnelStatus();
                 fetchBackupStatus();
                 fetchStorageBreakdown();
                 fetchJvmTuning();
                 fetchEcoModeAndAntiLag();
+                break;
+            case 9:
+                // Impostazioni dell'app (rotella): lingua, connessione al PC, notifiche e batteria, blocco, aggiornamenti
+                txtHeaderTitle.setText(I18n.t("ui.impostazioni_app"));
+                txtHeaderSubtitle.setText(I18n.t("app.connessione_notifiche_lingua"));
+                syncUrlsFromNtfy(false, null);
+                fetchTunnelStatus();
+                updateMonitorModeUI();
                 break;
         }
     }
@@ -869,6 +914,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
             selectSection(8);
         } else if (id == R.id.btnQuickGoPlayers) {
             selectSection(1);
+        } else if (id == R.id.btnTopSettings) {
+            vibrate(20);
+            selectSection(9);
         } else if (id == R.id.btnTopHome) {
             vibrate(20);
             selectSection(0);
@@ -1067,6 +1115,24 @@ public class MainActivity extends Activity implements View.OnClickListener {
             actionSaveSettings();
         } else if (id == R.id.btnTestPushNotification) {
             testPushNotification();
+        } else if (id == R.id.btnMonitorEco) {
+            vibrate(20);
+            ServerMonitorService.setMonitorMode(this, ServerMonitorService.MONITOR_MODE_ECO);
+            updateMonitorModeUI();
+            I18n.makeText(this, I18n.t("app.monitor_desc_eco"), Toast.LENGTH_SHORT).show();
+        } else if (id == R.id.btnMonitorSmart) {
+            vibrate(20);
+            ServerMonitorService.setMonitorMode(this, ServerMonitorService.MONITOR_MODE_SMART);
+            // Senza esclusione Android non lascia accendere l'ascolto quando il server si avvia con l'app chiusa
+            requestIgnoreBatteryOptimizations();
+            updateMonitorModeUI();
+            I18n.makeText(this, I18n.t("app.monitor_desc_smart"), Toast.LENGTH_SHORT).show();
+        } else if (id == R.id.btnMonitorLive) {
+            vibrate(20);
+            ServerMonitorService.setMonitorMode(this, ServerMonitorService.MONITOR_MODE_LIVE);
+            requestIgnoreBatteryOptimizations();
+            updateMonitorModeUI();
+            I18n.makeText(this, I18n.t("app.monitor_desc_live"), Toast.LENGTH_SHORT).show();
         } else if (id == R.id.btnSyncNtfyConnection) {
             syncUrlsFromNtfy(true, null);
         } else if (id == R.id.btnTriggerBackup) {
@@ -1229,6 +1295,42 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
     }
 
+    private void updateMonitorModeUI() {
+        if (btnMonitorEco == null || btnMonitorSmart == null || btnMonitorLive == null) return;
+        int mode = ServerMonitorService.getMonitorMode(this);
+        int inactiveColor = Color.parseColor("#9a9ca2");
+        String ecoLabel = I18n.t("ui.batteria_eco");
+
+        btnMonitorEco.setText(mode == ServerMonitorService.MONITOR_MODE_ECO ? ("✓ " + ecoLabel) : ecoLabel);
+        btnMonitorEco.setBackgroundResource(mode == ServerMonitorService.MONITOR_MODE_ECO ? R.drawable.btn_blue : R.drawable.btn_slate);
+        btnMonitorEco.setTextColor(mode == ServerMonitorService.MONITOR_MODE_ECO ? Color.WHITE : inactiveColor);
+
+        btnMonitorSmart.setText(mode == ServerMonitorService.MONITOR_MODE_SMART ? "✓ Smart" : "Smart");
+        btnMonitorSmart.setBackgroundResource(mode == ServerMonitorService.MONITOR_MODE_SMART ? R.drawable.btn_blue : R.drawable.btn_slate);
+        btnMonitorSmart.setTextColor(mode == ServerMonitorService.MONITOR_MODE_SMART ? Color.WHITE : inactiveColor);
+
+        btnMonitorLive.setText(mode == ServerMonitorService.MONITOR_MODE_LIVE ? "✓ 24/7" : "24/7");
+        btnMonitorLive.setBackgroundResource(mode == ServerMonitorService.MONITOR_MODE_LIVE ? R.drawable.btn_purple : R.drawable.btn_slate);
+        btnMonitorLive.setTextColor(mode == ServerMonitorService.MONITOR_MODE_LIVE ? Color.WHITE : inactiveColor);
+
+        if (txtMonitorModeDesc != null) {
+            String desc;
+            if (mode == ServerMonitorService.MONITOR_MODE_SMART) {
+                desc = I18n.t("app.monitor_desc_smart");
+            } else if (mode == ServerMonitorService.MONITOR_MODE_LIVE) {
+                desc = I18n.t("app.monitor_desc_live");
+            } else {
+                desc = I18n.t("app.monitor_desc_eco");
+            }
+            // Smart e 24/7 senza esclusione dall'ottimizzazione batteria: Android blocca l'ascolto in background
+            if (mode != ServerMonitorService.MONITOR_MODE_ECO && Build.VERSION.SDK_INT >= 31
+                    && !ServerMonitorService.isBatteryExempt(this)) {
+                desc += "\n" + I18n.t("app.monitor_serve_esclusione_batteria");
+            }
+            txtMonitorModeDesc.setText(desc);
+        }
+    }
+
     private void ensureAuthToken(final Runnable onReady) {
         ensureAuthToken(onReady, false);
     }
@@ -1251,10 +1353,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
             return;
         }
         String pin = mAdminPin != null ? mAdminPin : "";
-        String base = getEffectiveBaseUrl();
+        final String base = getEffectiveBaseUrl();
         // Il PC ha rifiutato da poco l'accesso via internet per PIN predefinito: niente nuovi tentativi per 1 minuto
         boolean blockedRecently = System.currentTimeMillis() < mDefaultPinBlockedUntil
-            || System.currentTimeMillis() < mAuthLockedUntil;
+            || isAuthLocked(base);
         final SharedPreferences authPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         boolean pinRejected = !pin.isEmpty() && pin.equals(authPrefs.getString(PREF_ADMIN_PIN_REJECTED, ""));
         if (pin.isEmpty() || base == null || base.isEmpty() || blockedRecently || pinRejected) {
@@ -1339,7 +1441,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     mDefaultPinBlockedUntil = System.currentTimeMillis() + 60000;
                     I18n.makeText(MainActivity.this, I18n.t("app.accesso_internet_bloccato_sul_pc_host"), Toast.LENGTH_LONG).show();
                 } else if (error != null && error.contains("HTTP 429")) {
-                    I18n.makeText(MainActivity.this, authLockMessage(error), Toast.LENGTH_LONG).show();
+                    I18n.makeText(MainActivity.this, authLockMessage(error, base), Toast.LENGTH_LONG).show();
                 } else if (error != null && (error.contains("401") || error.contains("403"))) {
                     // PIN cambiato sul PC: lo si ricorda come rifiutato, così non si ritenta da soli
                     authPrefs.edit().putString(PREF_ADMIN_PIN_REJECTED, triedPin).apply();
@@ -1360,14 +1462,19 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     // Blocco del PC per troppi PIN errati: il PC dice quanto manca ("riprova tra 7 minuti e 12 secondi").
     // Si ricorda la scadenza e si restituisce il messaggio da mostrare.
-    private String authLockMessage(String error) {
+    private String authLockMessage(String error, String base) {
         long seconds = AUTH_LOCK_MS / 1000;
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\\"retry_after\\\"\\s*:\\s*(\\d+)").matcher(error);
         if (m.find()) {
             try { seconds = Long.parseLong(m.group(1)); } catch (NumberFormatException ignored) {}
         }
         mAuthLockedUntil = System.currentTimeMillis() + seconds * 1000L;
+        mAuthLockedBase = base;
         return authLockRemainingText();
+    }
+
+    private boolean isAuthLocked(String base) {
+        return System.currentTimeMillis() < mAuthLockedUntil && mAuthLockedBase.equals(base);
     }
 
     private String authLockRemainingText() {
@@ -1911,7 +2018,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
                                 Matcher mRem = PcTls.REMOTE_URL_PATTERN.matcher(combined);
                                 if (mRem.find()) directRemote = mRem.group().replaceAll("/+$", "");
-                                Matcher mLoc = Pattern.compile("http://(?:192\\.168|10\\.|172\\.(?:1[6-9]|2[0-9]|3[01]))\\.[0-9.]+:[0-9]+").matcher(combined);
+                                Matcher mLoc = Pattern.compile("http://(?:192\\.168|10\\.[0-9]{1,3}|172\\.(?:1[6-9]|2[0-9]|3[01]))\\.[0-9]{1,3}\\.[0-9]{1,3}:[0-9]+").matcher(combined);
                                 if (mLoc.find()) directLocal = mLoc.group().replaceAll("/+$", "");
                                 Matcher mSig = Pattern.compile("sig=([0-9a-fA-F]{64})").matcher(combined);
                                 if (mSig.find()) sig = mSig.group(1);
@@ -1997,6 +2104,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     mServerState = state;
                     JSONObject ecoState = obj.optJSONObject("eco_mode");
                     mEcoSleeping = ecoState != null && ecoState.optBoolean("sleeping", false);
+                    boolean activeForMonitor = ("ONLINE".equalsIgnoreCase(state)
+                            || "STARTING".equalsIgnoreCase(state)
+                            || "RESTARTING".equalsIgnoreCase(state)) && !mEcoSleeping;
+                    ServerMonitorService.onServerStateObserved(MainActivity.this, activeForMonitor);
                     if (mBackupAfterStop && ("STOPPED".equalsIgnoreCase(state) || "OFFLINE".equalsIgnoreCase(state) || "CRASHED".equalsIgnoreCase(state))) {
                         mBackupAfterStop = false;
                         startBackupAction();
@@ -2231,8 +2342,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     if (ecoObj != null) {
                         boolean ecoOn = ecoObj.optBoolean("enabled", false);
                         int ecoMins = ecoObj.optInt("minutes", 45);
-                        if (chkEcoMode != null) chkEcoMode.setChecked(ecoOn);
-                        setEcoMinutesUI(ecoMins);
+                        if (!mEcoLagLoaded) {
+                            if (chkEcoMode != null) chkEcoMode.setChecked(ecoOn);
+                            setEcoMinutesUI(ecoMins);
+                        }
                         if (txtEcoModeStatusBadge != null) {
                             txtEcoModeStatusBadge.setText(ecoOn ? I18n.t("app.attiva_m", ecoMins) : I18n.t("ui.disattiva"));
                             txtEcoModeStatusBadge.setTextColor(Color.parseColor(ecoOn ? "#a5d36f" : "#9a9ca2"));
@@ -2243,13 +2356,16 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     if (lagObj != null) {
                         boolean lagOn = lagObj.optBoolean("enabled", true);
                         boolean autoClean = lagObj.optBoolean("auto_clean", true);
-                        if (chkAntiLagEnabled != null) chkAntiLagEnabled.setChecked(lagOn);
-                        if (chkAntiLagAutoClean != null) chkAntiLagAutoClean.setChecked(autoClean);
+                        if (!mEcoLagLoaded) {
+                            if (chkAntiLagEnabled != null) chkAntiLagEnabled.setChecked(lagOn);
+                            if (chkAntiLagAutoClean != null) chkAntiLagAutoClean.setChecked(autoClean);
+                        }
                         if (txtAntiLagStatusBadge != null) {
                             txtAntiLagStatusBadge.setText(lagOn ? I18n.t("ui.attivo") : I18n.t("app.disattivo"));
                             txtAntiLagStatusBadge.setTextColor(Color.parseColor(lagOn ? "#a5d36f" : "#9a9ca2"));
                         }
                     }
+                    mEcoLagLoaded = true;
 
                 } catch (Exception ignored) {}
             }
@@ -2484,24 +2600,18 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
                     if (which == 0) {
-                        submitCommand("op " + playerName);
-                        I18n.makeText(MainActivity.this, I18n.t("app.promosso_op", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("op " + playerName, I18n.t("app.promosso_op", playerName), false);
                     } else if (which == 1) {
-                        submitCommand("deop " + playerName);
-                        I18n.makeText(MainActivity.this, I18n.t("app.permessi_op_rimossi", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("deop " + playerName, I18n.t("app.permessi_op_rimossi", playerName), false);
                     } else if (which == 2) {
                         submitCommand("effect give " + playerName + " minecraft:instant_health 1 255");
-                        submitCommand("effect give " + playerName + " minecraft:saturation 1 255");
-                        I18n.makeText(MainActivity.this, I18n.t("app.salute_fame_ripristinate", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("effect give " + playerName + " minecraft:saturation 1 255", I18n.t("app.salute_fame_ripristinate", playerName), false);
                     } else if (which == 3) {
-                        submitCommand("gamemode survival " + playerName);
-                        I18n.makeText(MainActivity.this, I18n.t("app.impostato_sopravvivenza", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("gamemode survival " + playerName, I18n.t("app.impostato_sopravvivenza", playerName), false);
                     } else if (which == 4) {
-                        submitCommand("gamemode creative " + playerName);
-                        I18n.makeText(MainActivity.this, I18n.t("app.impostato_creativa", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("gamemode creative " + playerName, I18n.t("app.impostato_creativa", playerName), false);
                     } else if (which == 5) {
-                        submitCommand("gamemode spectator " + playerName);
-                        I18n.makeText(MainActivity.this, I18n.t("app.impostato_spettatore", playerName), Toast.LENGTH_SHORT).show();
+                        submitCommand("gamemode spectator " + playerName, I18n.t("app.impostato_spettatore", playerName), false);
                     } else if (which == 6) {
                         teleportPlayerToSpawn(playerName);
                     } else if (which == 7) {
@@ -2553,8 +2663,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 public void onClick(DialogInterface dialog, int which) {
                     String msg = input.getText().toString().trim();
                     if (!msg.isEmpty()) {
-                        submitCommand("msg " + playerName + " " + msg);
-                        I18n.makeText(MainActivity.this, I18n.t("app.messaggio_privato_inviato"), Toast.LENGTH_SHORT).show();
+                        submitCommand("msg " + playerName + " " + msg, I18n.t("app.messaggio_privato_inviato"), false);
                     }
                 }
             })
@@ -2569,8 +2678,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             .setPositiveButton(I18n.t("app.si_svuota"), new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
-                    submitCommand("clear " + playerName);
-                    I18n.makeText(MainActivity.this, I18n.t("app.inventario_svuotato", playerName), Toast.LENGTH_SHORT).show();
+                    submitCommand("clear " + playerName, I18n.t("app.inventario_svuotato", playerName), false);
                 }
             })
             .setNegativeButton(I18n.t("app.annulla"), null)
@@ -2584,9 +2692,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             .setPositiveButton(I18n.t("app.espelli"), new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
-                    submitCommand("kick " + playerName + " Espulso dall'amministratore");
-                    I18n.makeText(MainActivity.this, I18n.t("app.espulso_dal_server", playerName), Toast.LENGTH_SHORT).show();
-                    fetchPlayersAndWhitelist();
+                    submitCommand("kick " + playerName + " Espulso dall'amministratore", I18n.t("app.espulso_dal_server", playerName), true);
                 }
             })
             .setNegativeButton(I18n.t("app.annulla"), null)
@@ -2600,9 +2706,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             .setPositiveButton(I18n.t("app.banna"), new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
-                    submitCommand("ban " + playerName + " Bandito dall'amministratore");
-                    I18n.makeText(MainActivity.this, I18n.t("app.bannato_dal_server", playerName), Toast.LENGTH_SHORT).show();
-                    fetchPlayersAndWhitelist();
+                    submitCommand("ban " + playerName + " Bandito dall'amministratore", I18n.t("app.bannato_dal_server", playerName), true);
                 }
             })
             .setNegativeButton(I18n.t("app.annulla"), null)
@@ -3133,6 +3237,12 @@ public class MainActivity extends Activity implements View.OnClickListener {
      * giocatore), cancellando quello che si stava scrivendo.
      */
     private boolean submitCommand(String cmd) {
+        return submitCommand(cmd, null, false);
+    }
+
+    /** successMsg: mostrato solo quando il PC ha accettato il comando (prima "bannato" compariva subito, anche a
+     *  server spento o con un errore). refreshPlayers: rilegge poi la lista dei giocatori. */
+    private boolean submitCommand(String cmd, final String successMsg, final boolean refreshPlayers) {
         if (cmd == null || cmd.trim().isEmpty()) return false;
         final String commandStr = cmd.trim();
 
@@ -3165,6 +3275,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
                         @Override
                         public void run() { fetchLogs(); }
                     }, 400);
+                    if (successMsg != null) I18n.makeText(MainActivity.this, successMsg, Toast.LENGTH_SHORT).show();
+                    if (refreshPlayers) fetchPlayersAndWhitelist();
                 }
                 @Override
                 public void onError(final String error) {
@@ -3667,8 +3779,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 .setPositiveButton(I18n.t("app.salva_mondo_game_save_all"), new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        submitCommand("save-all");
-                        I18n.makeText(MainActivity.this, I18n.t("app.comando_save_all_inviato_mondo_stato"), Toast.LENGTH_LONG).show();
+                        submitCommand("save-all", I18n.t("app.comando_save_all_inviato_mondo_stato"), false);
                     }
                 })
                 .setNeutralButton(I18n.t("app.spegni_server_fai_backup"), new DialogInterface.OnClickListener() {
@@ -3765,7 +3876,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                 @Override
                                 public void run() {
                                     I18n.makeText(MainActivity.this, I18n.t("app.backup_avviato_sul_pc"), Toast.LENGTH_SHORT).show();
-                                    fetchBackupStatus();
+                                    onBackupOperationStarted(false);
                                 }
                             });
                         }
@@ -4102,7 +4213,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                         @Override
                         public void run() {
                             I18n.makeText(MainActivity.this, I18n.t("app.ripristino_mondo_avviato_successo"), Toast.LENGTH_SHORT).show();
-                            fetchBackupStatus();
+                            onBackupOperationStarted(true);
                         }
                     });
                 }
@@ -4141,10 +4252,24 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
     };
 
+    // Cresce a ogni backup o ripristino avviato da qui: le letture partite prima parlano dell'operazione precedente
+    private int mBackupOperation = 0;
+
+    /** Avvio accettato dal PC: si aspetta l'esito anche se finisce prima della prima lettura (es. archivio danneggiato
+     *  o poco spazio). Prima in quel caso l'errore non si vedeva e restava "avviato con successo". */
+    private void onBackupOperationStarted(boolean restore) {
+        mBackupOperation++;
+        mWasRunningBackup = !restore;
+        mWasRunningRestore = restore;
+        fetchBackupStatus();
+    }
+
     private void fetchBackupStatus() {
+        final int operationAtRequest = mBackupOperation;
         executeApiCall("/api/backup/status", "GET", null, new ApiClient.ApiCallback() {
             @Override
             public void onSuccess(String response) {
+                if (operationAtRequest != mBackupOperation) return;
                 try {
                     JSONObject obj = new JSONObject(response);
                     boolean isRunning = obj.optBoolean("active", obj.optBoolean("running", obj.optBoolean("in_progress", false)));
@@ -4212,7 +4337,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
                         StringBuilder sb = new StringBuilder();
                         if (!statusMsg.isEmpty()) {
-                            sb.append("").append(statusMsg).append("\n");
+                            sb.append(I18n.fromPc(statusMsg)).append("\n");
                         }
                         if (!isRestore) {
                             sb.append((I18n.t("app.tempo_rimanente") + " ")).append(etaFormatted).append("\n");
@@ -4228,9 +4353,11 @@ public class MainActivity extends Activity implements View.OnClickListener {
                         }
                         if (totalMb > 0 && !isRestore) {
                             if (totalMb >= 1024) {
-                                sb.append(String.format(java.util.Locale.US, "Progresso: %.2f / %.2f GB (%d%%)\n", processedMb / 1024.0, totalMb / 1024.0, percent));
+                                sb.append(I18n.t("app.progresso_gb", String.format(java.util.Locale.US, "%.2f", processedMb / 1024.0),
+                                    String.format(java.util.Locale.US, "%.2f", totalMb / 1024.0), percent)).append("\n");
                             } else {
-                                sb.append(String.format(java.util.Locale.US, "Progresso: %.1f / %.1f MB (%d%%)\n", processedMb, totalMb, percent));
+                                sb.append(I18n.t("app.progresso_mb", String.format(java.util.Locale.US, "%.1f", processedMb),
+                                    String.format(java.util.Locale.US, "%.1f", totalMb), percent)).append("\n");
                             }
                         }
                         int filesProcessed = obj.optInt("files_processed", 0);
@@ -4239,7 +4366,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                             sb.append((I18n.t("app.file") + " ")).append(filesProcessed).append(" / ").append(filesTotal).append("\n");
                         }
                         if (!currentFile.isEmpty()) {
-                            sb.append(isRestore ? (I18n.t("app.estrazione") + " ") : (I18n.t("app.scrittura") + " ")).append(currentFile);
+                            sb.append(isRestore ? (I18n.t("app.estrazione") + " ") : (I18n.t("app.scrittura") + " ")).append(I18n.fromPc(currentFile));
                         }
                         txtBackupInfo.setText(sb.toString().trim());
 
@@ -4259,7 +4386,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                             if (completed) {
                                 if (!date.isEmpty() && !date.equals(mLastNotifiedBackupDate)) {
                                     mLastNotifiedBackupDate = date;
-                                    showBackupCompleteDialog(sizeMb, date, targetFilename);
+                                    showBackupCompleteDialog(sizeMb, date, targetFilename, backupWarnings(obj));
                                     showLocalBackupCompleteNotification(sizeMb, targetFilename);
                                 }
                             } else {
@@ -4269,7 +4396,11 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
                         if (mWasRunningRestore) {
                             mWasRunningRestore = false;
-                            if (err.isEmpty() || "null".equals(err)) {
+                            // Riuscito solo se il PC dice che è finito: prima bastava "nessun errore", che è anche la
+                            // risposta del programma riavviato a metà ripristino (senza "operation"), con il mondo a metà
+                            if (!isRestore && obj.has("operation")) {
+                                // Sul PC è già passata un'altra operazione: l'esito del ripristino non si sa più
+                            } else if (isRestore && completed) {
                                 new I18n.Builder(MainActivity.this)
                                     .setTitle(I18n.t("app.ripristino_completato"))
                                     .setMessage(I18n.t("app.mondo_dati_server_minecraft_sono_stati"))
@@ -4278,7 +4409,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
                             } else {
                                 new I18n.Builder(MainActivity.this)
                                     .setTitle(I18n.t("app.ripristino_non_riuscito"))
-                                    .setMessage(I18n.t("app.errore_durante_ripristino", err))
+                                    .setMessage(err.isEmpty() || "null".equals(err)
+                                        ? I18n.t("app.ripristino_esito_non_confermato") : I18n.t("app.errore_durante_ripristino", err))
                                     .setPositiveButton(I18n.t("app.chiudi"), null)
                                     .show();
                             }
@@ -4304,6 +4436,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
             @Override
             public void onError(String error) {
+                if (operationAtRequest != mBackupOperation) return;
                 progBarBackup.setVisibility(View.GONE);
                 btnTriggerBackup.setEnabled(true);
                 if (btnRestoreBackup != null) btnRestoreBackup.setEnabled(true);
@@ -4311,14 +4444,33 @@ public class MainActivity extends Activity implements View.OnClickListener {
         });
     }
 
-    private void showBackupCompleteDialog(final double sizeMb, final String date, final String filename) {
+    /** Copia su Drive non riuscita e file non letti: prima la finestra diceva solo "completato". Vuoto se è tutto a posto. */
+    private String backupWarnings(JSONObject status) {
+        StringBuilder sb = new StringBuilder();
+        if (!status.isNull("cloud_error") && !status.optString("cloud_error").isEmpty()) {
+            sb.append("\n\n").append(I18n.fromPc(status.optString("status")));
+        }
+        JSONArray skipped = status.optJSONArray("skipped_files");
+        if (skipped != null && skipped.length() > 0) {
+            StringBuilder names = new StringBuilder();
+            for (int i = 0; i < skipped.length() && i < 5; i++) {
+                if (i > 0) names.append(", ");
+                names.append(skipped.optString(i));
+            }
+            if (skipped.length() > 5) names.append(" ...");
+            sb.append("\n\n").append(I18n.t("pc.backup_file_non_letti", skipped.length(), names.toString()));
+        }
+        return sb.toString();
+    }
+
+    private void showBackupCompleteDialog(final double sizeMb, final String date, final String filename, final String warnings) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
                     new I18n.Builder(MainActivity.this)
                         .setTitle(I18n.t("app.backup_completato"))
-                        .setMessage(I18n.t("app.backup_server_minecraft_stato_creato", filename, sizeMb, date))
+                        .setMessage(I18n.t("app.backup_server_minecraft_stato_creato", filename, sizeMb, date) + warnings)
                         .setIcon(R.drawable.ic_launcher)
                         .setPositiveButton(I18n.t("app.fantastico"), null)
                         .show();
@@ -4358,7 +4510,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                    .setContentIntent(pi)
                    .setPriority(Notification.PRIORITY_HIGH);
 
-            nm.notify(1003, builder.build());
+            nm.notify(1003, builder.setGroup("vx_backup").build());
         } catch (Exception ignored) {}
     }
 
@@ -4389,10 +4541,15 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     // ================= STORAGE BREAKDOWN & CLEAN LOGS =================
 
+    private boolean mStorageLoading = false;   // il PC scorre tutta la cartella del server: una richiesta alla volta
+
     private void fetchStorageBreakdown() {
+        if (mStorageLoading) return;
+        mStorageLoading = true;
         executeApiCall("/api/storage/breakdown", "GET", null, new ApiClient.ApiCallback() {
             @Override
             public void onSuccess(final String response) {
+                mStorageLoading = false;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -4413,7 +4570,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     }
                 });
             }
-            @Override public void onError(String error) {}
+            @Override public void onError(String error) { mStorageLoading = false; }
         });
     }
 
@@ -4504,8 +4661,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        // PC con una versione del programma precedente alla 4.14.0: l'indirizzo non esiste ancora
-                        target.setText(I18n.t("app.peso_backup_non_disponibile_aggiorna"));
+                        // 404: PC con una versione del programma precedente alla 4.14.0, l'indirizzo non esiste ancora
+                        target.setText(error != null && error.startsWith("HTTP 404")
+                            ? I18n.t("app.peso_backup_non_disponibile_aggiorna") : I18n.t("app.peso_backup_non_calcolabile"));
                     }
                 });
             }
@@ -4660,7 +4818,12 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
     }
 
+    /** Spunte e minuti già letti dal PC: poi li cambia solo l'utente. Prima ogni lettura dello stato (7,5 s) li
+     *  rimetteva come sul PC mentre si sceglieva, e "Salva" rimandava i valori vecchi. */
+    private boolean mEcoLagLoaded = false;
+
     private void fetchEcoModeAndAntiLag() {
+        mEcoLagLoaded = false;
         executeApiCall("/api/status", "GET", null, new ApiClient.ApiCallback() {
             @Override
             public void onSuccess(final String response) {
@@ -4692,6 +4855,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                     txtAntiLagStatusBadge.setTextColor(Color.parseColor(lagOn ? "#a5d36f" : "#9a9ca2"));
                                 }
                             }
+                            mEcoLagLoaded = true;
                         } catch (Exception ignored) {}
                     }
                 });
@@ -4700,8 +4864,28 @@ public class MainActivity extends Activity implements View.OnClickListener {
         });
     }
 
+    /** Disco del PC pieno (HTTP 507): in una finestra, perché Android taglia i Toast a due righe e "libera spazio" non si
+     *  leggeva. Gli altri errori restano un Toast. */
+    private void showSaveError(String text, String error) {
+        if (isFinishing() || isDestroyed()) return;
+        if (error == null || !error.startsWith("HTTP 507")) {
+            I18n.makeText(this, text, Toast.LENGTH_LONG).show();
+            return;
+        }
+        new I18n.Builder(this)
+            .setTitle(I18n.t("app.errore"))
+            .setMessage(text)
+            .setPositiveButton(I18n.t("app.chiudi"), null)
+            .show();
+    }
+
     private void actionSaveEcoMode() {
         try {
+            if (!mEcoLagLoaded) {   // valori del PC non ancora letti: si salverebbero quelli predefiniti
+                I18n.makeText(this, I18n.t("app.impostazioni_non_ancora_lette"), Toast.LENGTH_SHORT).show();
+                fetchEcoModeAndAntiLag();
+                return;
+            }
             final boolean enabled = chkEcoMode != null && chkEcoMode.isChecked();
             JSONObject body = new JSONObject();
             body.put("enabled", enabled);
@@ -4728,7 +4912,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            I18n.makeText(MainActivity.this, I18n.t("app.errore_salvataggio_eco_mode", error), Toast.LENGTH_LONG).show();
+                            showSaveError(I18n.t("app.errore_salvataggio_eco_mode", error), error);
                         }
                     });
                 }
@@ -4740,6 +4924,11 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     private void actionSaveAntiLag() {
         try {
+            if (!mEcoLagLoaded) {   // valori del PC non ancora letti: si salverebbero quelli predefiniti
+                I18n.makeText(this, I18n.t("app.impostazioni_non_ancora_lette"), Toast.LENGTH_SHORT).show();
+                fetchEcoModeAndAntiLag();
+                return;
+            }
             final boolean enabled = chkAntiLagEnabled != null && chkAntiLagEnabled.isChecked();
             final boolean autoClean = chkAntiLagAutoClean != null && chkAntiLagAutoClean.isChecked();
             JSONObject body = new JSONObject();
@@ -4767,7 +4956,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            I18n.makeText(MainActivity.this, I18n.t("app.errore_salvataggio_anti_lag", error), Toast.LENGTH_LONG).show();
+                            showSaveError(I18n.t("app.errore_salvataggio_anti_lag", error), error);
                         }
                     });
                 }
@@ -4858,37 +5047,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                     I18n.makeText(MainActivity.this, I18n.t("app.errore_lettura", filePath, I18n.t("app.errore_segnalato_dal_pc")), Toast.LENGTH_LONG).show();
                                     return;
                                 }
-                                final String content = obj.optString("content", "");
-
-                                final EditText editor = new EditText(MainActivity.this);
-                                editor.setText(content);
-                                editor.setTypeface(android.graphics.Typeface.MONOSPACE);
-                                editor.setTextSize(12);
-                                editor.setTextColor(Color.parseColor("#f4f4f5"));
-                                editor.setBackgroundColor(Color.parseColor("#0f0f11"));
-                                editor.setPadding(24, 24, 24, 24);
-                                editor.setInputType(android.text.InputType.TYPE_CLASS_TEXT |
-                                                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE |
-                                                    android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-                                editor.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
-
-                                ScrollView scroll = new ScrollView(MainActivity.this);
-                                scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                                    LinearLayout.LayoutParams.MATCH_PARENT, 800));
-                                scroll.addView(editor);
-
-                                new I18n.Builder(MainActivity.this)
-                                    .setTitle("" + filePath)
-                                    .setView(scroll)
-                                    .setPositiveButton(I18n.t("app.salva"), new DialogInterface.OnClickListener() {
-                                        @Override
-                                        public void onClick(DialogInterface dialog, int which) {
-                                            final String newContent = editor.getText().toString();
-                                            confirmSaveConfigFile(filePath, newContent);
-                                        }
-                                    })
-                                    .setNegativeButton(I18n.t("app.annulla"), null)
-                                    .show();
+                                showConfigEditor(filePath, obj.optString("content", ""));
                             } catch (Exception e) {
                                 I18n.makeText(MainActivity.this, I18n.t("app.errore_caricamento_file", e.getMessage()), Toast.LENGTH_SHORT).show();
                             }
@@ -4909,6 +5068,42 @@ public class MainActivity extends Activity implements View.OnClickListener {
         } catch (Exception e) {
             I18n.makeText(this, I18n.t("app.errore_codifica", e.getMessage()), Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** Un tocco fuori non chiude l'editor; se il salvataggio non riesce o si annulla la conferma si riapre con il testo
+     *  scritto. Prima in quei casi le modifiche andavano perse. */
+    private void showConfigEditor(final String filePath, String content) {
+        if (isFinishing() || isDestroyed()) return;
+        final EditText editor = new EditText(MainActivity.this);
+        editor.setText(content);
+        editor.setTypeface(android.graphics.Typeface.MONOSPACE);
+        editor.setTextSize(12);
+        editor.setTextColor(Color.parseColor("#f4f4f5"));
+        editor.setBackgroundColor(Color.parseColor("#0f0f11"));
+        editor.setPadding(24, 24, 24, 24);
+        editor.setInputType(android.text.InputType.TYPE_CLASS_TEXT |
+                            android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE |
+                            android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+
+        ScrollView scroll = new ScrollView(MainActivity.this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 800));
+        scroll.addView(editor);
+
+        new I18n.Builder(MainActivity.this)
+            .setTitle("" + filePath)
+            .setView(scroll)
+            .setPositiveButton(I18n.t("app.salva"), new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    final String newContent = editor.getText().toString();
+                    confirmSaveConfigFile(filePath, newContent);
+                }
+            })
+            .setCancelable(false)
+            .setNegativeButton(I18n.t("app.annulla"), null)
+            .show();
     }
 
     private void confirmSaveConfigFile(final String filePath, final String newContent) {
@@ -4942,6 +5137,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                     @Override
                                     public void run() {
                                         I18n.makeText(MainActivity.this, I18n.t("app.errore_salvataggio_2", filePath, error), Toast.LENGTH_LONG).show();
+                                        showConfigEditor(filePath, newContent);
                                     }
                                 });
                             }
@@ -4951,7 +5147,13 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     }
                 }
             })
-            .setNegativeButton(I18n.t("app.annulla"), null)
+            .setCancelable(false)
+            .setNegativeButton(I18n.t("app.annulla"), new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    showConfigEditor(filePath, newContent);
+                }
+            })
             .show();
     }
 
@@ -4971,6 +5173,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     dialog.dismiss();
                     if (which == current) return;
                     I18n.setLanguage(MainActivity.this, I18n.CODES[which]);
+                    updateMonitorModeUI();
                     Button btnAppLanguage = findViewById(R.id.btnAppLanguage);
                     if (btnAppLanguage != null) btnAppLanguage.setText(I18n.getLanguage().toUpperCase(java.util.Locale.ROOT));
                     // Nomi dei tipi di notifica (Impostazioni di Android) nella nuova lingua
@@ -5276,13 +5479,15 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void showPinFallbackDialog() {
+        // Risposta del PC o impronta annullata con la schermata già chiusa o ricreata: aprire la finestra chiudeva l'app
+        if (isFinishing() || isDestroyed()) return;
         final EditText pinInput = new EditText(this);
         pinInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         pinInput.setHint(I18n.t("app.inserisci_pin_pc"));
         // Un campo password usa il carattere a larghezza fissa: quello normale dell'app, come nel resto delle finestre
         pinInput.setTypeface(android.graphics.Typeface.DEFAULT);
 
-        new I18n.Builder(this)
+        AlertDialog.Builder dialog = new I18n.Builder(this)
             .setTitle(I18n.t("app.autenticazione_pin"))
             .setView(withDialogMargins(pinInput))
             .setCancelable(false)
@@ -5291,8 +5496,17 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 public void onClick(DialogInterface dialog, int which) {
                     verifyPinWithPc(pinInput.getText().toString().trim());
                 }
-            })
-            .show();
+            });
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Android annulla l'impronta quando si esce un momento dall'app: prima restava solo il PIN
+            dialog.setNeutralButton(I18n.t("app.usa_impronta"), new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface d, int which) {
+                    requestBiometricOrCredentialAuth();
+                }
+            });
+        }
+        dialog.show();
     }
 
     // Il PIN scritto nella finestra di sblocco si controlla con il PC: se è giusto diventa il PIN salvato nell'app.
@@ -5303,7 +5517,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             unlockWithSavedPin(entered);
             return;
         }
-        if (System.currentTimeMillis() < mAuthLockedUntil) {
+        if (isAuthLocked(base)) {
             I18n.makeText(this, authLockRemainingText(), Toast.LENGTH_LONG).show();
             showPinFallbackDialog();
             return;
@@ -5325,7 +5539,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void postUnlockPin(final String entered) {
-        String base = getEffectiveBaseUrl();
+        final String base = getEffectiveBaseUrl();
         String body = "{\"pin\":\"" + entered.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
         ApiClient.post(base + "/api/auth/verify", body, null, 4000, new ApiClient.ApiCallback() {
             @Override
@@ -5344,7 +5558,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             public void onError(String error) {
                 if (error != null && error.contains("HTTP 429")) {
                     vibrate(200);
-                    I18n.makeText(MainActivity.this, authLockMessage(error), Toast.LENGTH_LONG).show();
+                    I18n.makeText(MainActivity.this, authLockMessage(error, base), Toast.LENGTH_LONG).show();
                     showPinFallbackDialog();
                 } else if (error != null && error.contains("HTTP 403") && !error.contains("PIN predefinito")) {
                     vibrate(200);
@@ -5368,6 +5582,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void onUnlockSuccess() {
+        if (isFinishing() || isDestroyed()) return;
         mIsAuthenticated = true;
         authLayout.setVisibility(View.GONE);
         ensureAuthToken(null);
@@ -5445,6 +5660,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().remove(PREF_PC_HOST_ID)
                 .remove(ApiClient.PREF_HOST_PROOF_SEEN).remove(ApiClient.PREF_APP_PROOF_SEEN).apply();
             mLocalVerifiedUrl = "";
+            // Nuovo accesso subito: prima, con lo stesso PIN, il PC si riconosceva solo alla riapertura dell'app
+            mPushConfigSynced = false;
+            mLastPushSyncAttempt = 0;
         }
         if (edtAdminPin != null) {
             String newPin = edtAdminPin.getText().toString().trim();
@@ -5595,7 +5813,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                    .setAutoCancel(true)
                    .setContentIntent(pi);
 
-            nm.notify(1002, builder.build());
+            nm.notify(1002, builder.setGroup("vx_update").build());
         } catch (Exception ignored) {}
     }
 
@@ -5608,6 +5826,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (mIsAuthenticated) {
             startPolling();
         }
+        // Al ritorno dalla finestra "Ignora ottimizzazione batteria" l'avviso nelle Impostazioni si aggiorna
+        updateMonitorModeUI();
         if (mPendingInstallApk != null && mPendingInstallApk.exists()) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
                 File toInstall = mPendingInstallApk;
@@ -5617,11 +5837,15 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
     }
 
+    private AlertDialog mUpdateDialog = null;
+
     private void showUpdateAvailableDialog(final String versionName, final String notes, final String downloadEndpoint) {
+        // Aprendo l'app dalla notifica i controlli sono due (all'apertura e della notifica): prima due finestre uguali
+        if (mUpdateDialog != null && mUpdateDialog.isShowing()) return;
         final String effectiveBase = getEffectiveBaseUrl();
         final String fullUrl = downloadEndpoint.startsWith("http") ? downloadEndpoint : (effectiveBase + downloadEndpoint);
         final String vClean = (versionName != null && versionName.startsWith("v")) ? versionName : ("v" + versionName);
-        new I18n.Builder(this)
+        mUpdateDialog = new I18n.Builder(this)
             .setTitle(I18n.t("app.aggiornamento_disponibile", vClean))
             .setMessage(I18n.t("app.disponibile_nuovo_aggiornamento", notes))
             .setPositiveButton(I18n.t("app.scarica_installa"), new DialogInterface.OnClickListener() {
@@ -5905,6 +6129,16 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     public void run() {
                         vibrate(40);
                         I18n.makeText(MainActivity.this, I18n.t("app.notifica_inviata_controlla_tendina"), Toast.LENGTH_LONG).show();
+                        // In modalità Eco (o Smart a server spento) lo stream live non è attivo: esegue un poll rapido
+                        // dopo 2,5 s così l'utente vede subito la notifica di prova nella tendina.
+                        if (!ServerMonitorService.isServiceRunning()) {
+                            mPollHandler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    ServerMonitorService.pollNtfyOnceAsync(MainActivity.this, true);
+                                }
+                            }, 2500);
+                        }
                     }
                 });
             }

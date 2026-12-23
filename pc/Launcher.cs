@@ -718,7 +718,10 @@ namespace MinecraftControlCenter
                 try
                 {
                     string setup = DownloadInstaller(m);
-                    Process.Start(new ProcessStartInfo(setup, "--update") { UseShellExecute = true });
+                    ProcessStartInfo psi = new ProcessStartInfo(setup, "--update") { UseShellExecute = true };
+                    // Cartella scelta durante l'installazione: senza dirlo l'installer aggiornava quella predefinita
+                    if (!Program.IsDefaultInstallDir()) psi.Arguments += " --dir \"" + Program.InstallDir + "\"";
+                    Process.Start(psi);
                 }
                 catch (Exception ex)
                 {
@@ -816,6 +819,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "Runtime Python non trovato.\r\nReinstalla il programma: la cartella 'python' dell'installazione è mancante." },
                 { "err.python_start", "Errore nell'avvio di Python:\r\n{0}" },
                 { "err.closed", "Il pannello si è chiuso all'avvio (codice {0})." },
+                { "err.port_busy", "La porta {0} è già usata da un altro programma, quindi il pannello non può partire.\r\nChiudi quel programma e riprova." },
                 { "err.timeout", "Il pannello non ha risposto sulla porta {0} entro 45 secondi." },
                 { "pick.run_bat_title", "Seleziona il file di avvio del server (run.bat)" },
                 { "pick.folder_title", "Seleziona la cartella del server Minecraft (entra nella cartella e scegli run.bat o un file qualsiasi)" },
@@ -833,6 +837,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Cerca il PC Host e ricollegati" },
                 { "tray.change_address", "Cambia indirizzo del PC Host..." },
                 { "prompt.address", "Indirizzo del PC Host (es. http://192.168.1.50:8080), oppure 'auto' per cercarlo da solo:" },
+                { "prompt.invalid", "Indirizzo non valido. Scrivilo come in questo esempio: http://192.168.1.50:8080" },
                 { "prompt.address_title", "Indirizzo del PC Host" },
                 { "prompt.save", "Salva" },
                 { "prompt.cancel", "Annulla" },
@@ -886,6 +891,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "Python runtime not found.\r\nReinstall the program: the 'python' folder of the installation is missing." },
                 { "err.python_start", "Error starting Python:\r\n{0}" },
                 { "err.closed", "The panel closed while starting (code {0})." },
+                { "err.port_busy", "Port {0} is already used by another program, so the panel cannot start.\r\nClose that program and try again." },
                 { "err.timeout", "The panel did not respond on port {0} within 45 seconds." },
                 { "pick.run_bat_title", "Select the server start file (run.bat)" },
                 { "pick.folder_title", "Select the Minecraft server folder (open the folder and pick run.bat or any file)" },
@@ -903,6 +909,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Find the Host PC and reconnect" },
                 { "tray.change_address", "Change Host PC address..." },
                 { "prompt.address", "Host PC address (e.g. http://192.168.1.50:8080), or 'auto' to find it automatically:" },
+                { "prompt.invalid", "Invalid address. Write it like this example: http://192.168.1.50:8080" },
                 { "prompt.address_title", "Host PC address" },
                 { "prompt.save", "Save" },
                 { "prompt.cancel", "Cancel" },
@@ -956,6 +963,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "No se encontró el entorno de Python.\r\nReinstala el programa: falta la carpeta 'python' de la instalación." },
                 { "err.python_start", "Error al iniciar Python:\r\n{0}" },
                 { "err.closed", "El panel se cerró al iniciarse (código {0})." },
+                { "err.port_busy", "El puerto {0} ya lo usa otro programa, por lo que el panel no puede iniciarse.\r\nCierra ese programa y vuelve a intentarlo." },
                 { "err.timeout", "El panel no respondió en el puerto {0} en 45 segundos." },
                 { "pick.run_bat_title", "Selecciona el archivo de inicio del servidor (run.bat)" },
                 { "pick.folder_title", "Selecciona la carpeta del servidor de Minecraft (entra en la carpeta y elige run.bat o cualquier archivo)" },
@@ -973,6 +981,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Buscar el PC Host y reconectar" },
                 { "tray.change_address", "Cambiar dirección del PC Host..." },
                 { "prompt.address", "Dirección del PC Host (p. ej. http://192.168.1.50:8080), o 'auto' para buscarlo automáticamente:" },
+                { "prompt.invalid", "Dirección no válida. Escríbela como en este ejemplo: http://192.168.1.50:8080" },
                 { "prompt.address_title", "Dirección del PC Host" },
                 { "prompt.save", "Guardar" },
                 { "prompt.cancel", "Cancelar" },
@@ -1026,6 +1035,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "Environnement Python introuvable.\r\nRéinstallez le programme : le dossier 'python' de l'installation est manquant." },
                 { "err.python_start", "Erreur au démarrage de Python :\r\n{0}" },
                 { "err.closed", "Le panneau s'est fermé au démarrage (code {0})." },
+                { "err.port_busy", "Le port {0} est déjà utilisé par un autre programme, le panneau ne peut donc pas démarrer.\r\nFermez ce programme et réessayez." },
                 { "err.timeout", "Le panneau n'a pas répondu sur le port {0} en 45 secondes." },
                 { "pick.run_bat_title", "Sélectionnez le fichier de démarrage du serveur (run.bat)" },
                 { "pick.folder_title", "Sélectionnez le dossier du serveur Minecraft (ouvrez-le et choisissez run.bat ou n'importe quel fichier)" },
@@ -1043,6 +1053,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Rechercher le PC Hôte et se reconnecter" },
                 { "tray.change_address", "Modifier l'adresse du PC Hôte..." },
                 { "prompt.address", "Adresse du PC Hôte (ex. http://192.168.1.50:8080), ou 'auto' pour le rechercher automatiquement :" },
+                { "prompt.invalid", "Adresse non valide. Écrivez-la comme dans cet exemple : http://192.168.1.50:8080" },
                 { "prompt.address_title", "Adresse du PC Hôte" },
                 { "prompt.save", "Enregistrer" },
                 { "prompt.cancel", "Annuler" },
@@ -1096,6 +1107,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "Python-Laufzeit nicht gefunden.\r\nInstalliere das Programm neu: der Ordner 'python' der Installation fehlt." },
                 { "err.python_start", "Fehler beim Starten von Python:\r\n{0}" },
                 { "err.closed", "Das Panel wurde beim Start beendet (Code {0})." },
+                { "err.port_busy", "Port {0} wird bereits von einem anderen Programm verwendet, daher kann das Panel nicht starten.\r\nSchließe dieses Programm und versuche es erneut." },
                 { "err.timeout", "Das Panel hat auf Port {0} nicht innerhalb von 45 Sekunden geantwortet." },
                 { "pick.run_bat_title", "Startdatei des Servers auswählen (run.bat)" },
                 { "pick.folder_title", "Ordner des Minecraft-Servers auswählen (Ordner öffnen und run.bat oder eine beliebige Datei wählen)" },
@@ -1113,6 +1125,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Host-PC suchen und neu verbinden" },
                 { "tray.change_address", "Adresse des Host-PCs ändern..." },
                 { "prompt.address", "Adresse des Host-PCs (z. B. http://192.168.1.50:8080) oder 'auto', um ihn automatisch zu suchen:" },
+                { "prompt.invalid", "Ungültige Adresse. Schreibe sie wie in diesem Beispiel: http://192.168.1.50:8080" },
                 { "prompt.address_title", "Adresse des Host-PCs" },
                 { "prompt.save", "Speichern" },
                 { "prompt.cancel", "Abbrechen" },
@@ -1166,6 +1179,7 @@ namespace MinecraftControlCenter
                 { "err.no_runtime", "Ambiente Python não encontrado.\r\nReinstale o programa: a pasta 'python' da instalação está faltando." },
                 { "err.python_start", "Erro ao iniciar o Python:\r\n{0}" },
                 { "err.closed", "O painel fechou ao iniciar (código {0})." },
+                { "err.port_busy", "A porta {0} já está em uso por outro programa, por isso o painel não pode iniciar.\r\nFeche esse programa e tente novamente." },
                 { "err.timeout", "O painel não respondeu na porta {0} em 45 segundos." },
                 { "pick.run_bat_title", "Selecione o arquivo de início do servidor (run.bat)" },
                 { "pick.folder_title", "Selecione a pasta do servidor Minecraft (abra a pasta e escolha run.bat ou qualquer arquivo)" },
@@ -1183,6 +1197,7 @@ namespace MinecraftControlCenter
                 { "tray.reconnect", "Procurar o PC Host e reconectar" },
                 { "tray.change_address", "Alterar endereço do PC Host..." },
                 { "prompt.address", "Endereço do PC Host (ex.: http://192.168.1.50:8080), ou 'auto' para procurá-lo automaticamente:" },
+                { "prompt.invalid", "Endereço inválido. Escreva-o como neste exemplo: http://192.168.1.50:8080" },
                 { "prompt.address_title", "Endereço do PC Host" },
                 { "prompt.save", "Salvar" },
                 { "prompt.cancel", "Cancelar" },
@@ -1313,6 +1328,30 @@ namespace MinecraftControlCenter
             catch { }
         }
 
+        public static string InstallDir { get { return appDir; } }
+
+        /// <summary>True se il programma è in una delle due cartelle predefinite dell'installer (Host e Remoto).</summary>
+        public static bool IsDefaultInstallDir()
+        {
+            string programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+            return appDir.Equals(Path.Combine(programs, "Controllo Server Minecraft"), StringComparison.OrdinalIgnoreCase) ||
+                   appDir.Equals(Path.Combine(programs, "Controllo Server Minecraft Client"), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Porta del pannello da config.json, con le stesse regole di app.py (_valid_web_port). Prima qui era fissa
+        /// a 8080: cambiandola in config.json il pannello partiva ma la finestra continuava a cercarlo sulla 8080.</summary>
+        static int ReadWebPort(string configFile)
+        {
+            try
+            {
+                if (!File.Exists(configFile)) return 8080;
+                Match m = Regex.Match(File.ReadAllText(configFile), "\"web_port\"\\s*:\\s*\"?(\\d{1,5})\\b");
+                int port = m.Success ? int.Parse(m.Groups[1].Value) : 8080;
+                return port >= 1024 && port <= 65535 && port != 8443 ? port : 8080;
+            }
+            catch { return 8080; }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -1337,6 +1376,11 @@ namespace MinecraftControlCenter
 
             configPath = Path.Combine(appDir, "launcher_config.json");
             LoadLauncherConfig();
+            if (!isRemoteMode)
+            {
+                webPort = ReadWebPort(Path.Combine(appDir, "config.json"));
+                localUrl = "http://localhost:" + webPort;
+            }
 
             try
             {
@@ -1367,6 +1411,7 @@ namespace MinecraftControlCenter
                 {
                     SetupRemoteTray();
                     mainWindow = new MainWindow(remoteUrl, appIcon, trayIcon);
+                    CreateWindowHandle();
                     string startUrl = remoteUrl;
                     // Si impara dall'indirizzo salvato solo se l'Host non è ancora conosciuto, o nella rete di casa
                     // riconosciuta dal router: prima, al primo avvio in un bar, la rete del bar diventava "di casa"
@@ -1393,6 +1438,7 @@ namespace MinecraftControlCenter
                     // Modalità Host Locale: crea subito la finestra visibile e avvia backend Python in background
                     SetupLocalTray();
                     mainWindow = new MainWindow(localUrl, appIcon, trayIcon);
+                    CreateWindowHandle();
                     mainWindow.UpdateLoadingText(LauncherText.T("win.host_starting"));
 
                     if (isAutostart)
@@ -1423,6 +1469,13 @@ namespace MinecraftControlCenter
 
                 Application.Run();
             }
+        }
+
+        /// <summary>Crea subito la finestra di Windows, anche se resta nascosta (--autostart). Prima nasceva alla prima
+        /// apertura: fino ad allora non riceveva WM_SHOW_APP e il doppio clic sull'icona del Desktop non apriva nulla.</summary>
+        static void CreateWindowHandle()
+        {
+            IntPtr handle = mainWindow.Handle;
         }
 
         static void LoadLauncherConfig()
@@ -1637,7 +1690,12 @@ namespace MinecraftControlCenter
             {
                 string json = string.Format("{{\r\n  \"mode\": \"{0}\",\r\n  \"remote_url\": \"{1}\",\r\n  \"push_topic\": \"{2}\",\r\n  \"host_id\": \"{3}\",\r\n  \"cert_fingerprint\": \"{4}\",\r\n  \"home_gateway\": \"{5}\",\r\n  \"proof_key\": \"{6}\",\r\n  \"language\": \"{7}\"\r\n}}\r\n",
                     mode, url.Replace("\\", "/"), hostPushTopic, hostId, hostCertFingerprint, homeGatewayMac, hostProofKey, AppLanguage);
-                File.WriteAllText(configPath, json);
+                // Prima un file a parte, poi lo scambio: interrotto a metà (disco pieno, PC spento) il file restava vuoto
+                // e un PC Remoto ripartiva come PC Host
+                string tmp = configPath + ".tmp";
+                File.WriteAllText(tmp, json);
+                if (File.Exists(configPath)) File.Replace(tmp, configPath, null);
+                else File.Move(tmp, configPath);
             }
             catch (Exception ex)
             {
@@ -1663,6 +1721,13 @@ namespace MinecraftControlCenter
                 string newUrl = PromptInput(LauncherText.T("prompt.address"), LauncherText.T("prompt.address_title"), remoteUrl);
                 if (!string.IsNullOrEmpty(newUrl))
                 {
+                    // Senza "http://" l'indirizzo veniva salvato ma non si apriva, e l'Host di prima era già dimenticato
+                    newUrl = NormalizeHostUrl(newUrl);
+                    if (newUrl == null)
+                    {
+                        MessageBox.Show(LauncherText.T("prompt.invalid"), LauncherText.T("prompt.address_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
                     remoteUrl = newUrl;
                     hostPushTopic = "";  // nuovo Host: topic, identificativo e impronta vanno reimparati
                     hostId = "";
@@ -1824,7 +1889,11 @@ namespace MinecraftControlCenter
             BackendError = null;
             if (IsPortOpen("127.0.0.1", webPort, 300))
             {
-                return true; // Già attivo
+                // Prima bastava la porta aperta: con un altro programma sulla 8080 la finestra mostrava la sua pagina e il
+                // pannello non partiva, senza nessun avviso
+                if (IsVoxariumPanel(webPort)) return true; // Già attivo
+                BackendError = LauncherText.T("err.port_busy", webPort);
+                return false;
             }
             // Pannello già avviato da qui ma lento ad aprire la porta (es. antivirus al primo avvio): "Riprova" aspetta
             // lui. Prima ne avviava un secondo, che litigava con il primo per la porta e ne cancellava il registro
@@ -1992,19 +2061,24 @@ namespace MinecraftControlCenter
             catch {}
 
             // Se il backend Python era già attivo all'avvio del Launcher (pythonProcess == null),
-            // termina il processo python.exe della cartella runtime/ di questa installazione
+            // termina il processo python.exe della cartella python/ (installato) o runtime/ (sviluppo) di questa istanza
             try
             {
+                string pythonDir = Path.GetFullPath(Path.Combine(appDir, "python")).TrimEnd('\\') + "\\";
                 string runtimeDir = Path.GetFullPath(Path.Combine(appDir, "runtime")).TrimEnd('\\') + "\\";
                 foreach (Process p in Process.GetProcessesByName("python"))
                 {
                     try
                     {
                         string exePath = p.MainModule != null ? p.MainModule.FileName : null;
-                        if (!string.IsNullOrEmpty(exePath) &&
-                            Path.GetFullPath(exePath).StartsWith(runtimeDir, StringComparison.OrdinalIgnoreCase))
+                        if (!string.IsNullOrEmpty(exePath))
                         {
-                            p.Kill();
+                            string fullExe = Path.GetFullPath(exePath);
+                            if (fullExe.StartsWith(pythonDir, StringComparison.OrdinalIgnoreCase) ||
+                                fullExe.StartsWith(runtimeDir, StringComparison.OrdinalIgnoreCase))
+                            {
+                                p.Kill();
+                            }
                         }
                     }
                     catch { }
@@ -2048,6 +2122,49 @@ namespace MinecraftControlCenter
                 form.Controls.AddRange(new Control[] { label, textBox, buttonOk, buttonCancel });
                 return (form.ShowDialog() == DialogResult.OK) ? textBox.Text.Trim() : null;
             }
+        }
+
+        /// <summary>Indirizzo dell'Host scritto a mano: aggiunge "http://" se manca. "auto" resta com'è; null se non è valido.</summary>
+        static string NormalizeHostUrl(string text)
+        {
+            string s = (text ?? "").Trim();
+            if (s.Equals("auto", StringComparison.OrdinalIgnoreCase)) return "auto";
+            if (s.IndexOf("://", StringComparison.Ordinal) < 0) s = "http://" + s;
+            Uri u;
+            if (s.IndexOf('"') >= 0 || !Uri.TryCreate(s, UriKind.Absolute, out u) || string.IsNullOrEmpty(u.Host) ||
+                (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps)) return null;
+            return u.GetLeftPart(UriPartial.Authority);
+        }
+
+        /// <summary>False solo se sulla porta risponde di sicuro un altro programma. /api/status c'è in tutte le versioni del
+        /// pannello e si legge senza PIN; un pannello lento o in errore (nessuna risposta, 5xx) vale come nostro.</summary>
+        static bool IsVoxariumPanel(int port)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/api/status");
+                    req.Timeout = 3000;
+                    req.ReadWriteTimeout = 3000;
+                    req.Proxy = null;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader reader = new StreamReader(resp.GetResponseStream()))
+                    {
+                        string json = reader.ReadToEnd();
+                        return json.Contains("\"state\"") && (json.Contains("\"crash_protection\"") || json.Contains("\"scheduled_restart\""));
+                    }
+                }
+                catch (WebException ex)
+                {
+                    HttpWebResponse r = ex.Response as HttpWebResponse;
+                    if (r != null && (int)r.StatusCode < 500) return false;           // es. 404: il pannello lo ha sempre
+                    if (ex.Status == WebExceptionStatus.ServerProtocolViolation) return false;  // non parla http
+                }
+                catch { }
+                Thread.Sleep(500);
+            }
+            return true;
         }
 
         static bool IsPortOpen(string host, int port, int timeoutMs)

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Il package (com.minecraftserver.manager) e' in build.gradle (namespace) e in build_apk.py (PACKAGE) -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    android:versionCode="118"
-    android:versionName="4.13.12">
+    android:versionCode="124"
+    android:versionName="4.14.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -61,7 +61,7 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <!-- Servizio in background continuo per ricezione notifiche push istantanee -->
+        <!-- Servizio in background continuo per ricezione notifiche push istantanee (modalità Smart / 24/7) -->
         <service
             android:name=".ServerMonitorService"
             android:exported="false"
@@ -71,13 +71,20 @@
                 android:value="Monitoraggio server Minecraft e ricezione notifiche push istantanee" />
         </service>
 
-        <!-- Ricevitore avvio telefono per auto-partenza del monitoraggio -->
+        <!-- Controllo periodico a basso consumo tramite JobScheduler (tutte le modalità; in 24/7 riaccende l'ascolto se è caduto) -->
+        <service
+            android:name=".MonitorPollJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Ricevitore avvio telefono e aggiornamento dell'app per auto-partenza del monitoraggio -->
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

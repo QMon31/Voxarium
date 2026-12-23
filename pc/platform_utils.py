@@ -52,15 +52,35 @@ def read_script_text(path: str):
     return data.decode(enc, errors="surrogateescape"), enc
 
 
+CONFIG_NOT_SAVED_MSG = ("Impostazioni non scritte sul disco: valgono solo fino alla chiusura del programma. Libera spazio "
+                        "sul disco e salva di nuovo.")
+
+
 def write_text_atomic(path: str, text: str, newline: Optional[str] = None, encoding: str = "utf-8") -> None:
     """Scrive il file in modo che non resti mai a metà: prima un .tmp accanto, poi lo scambio (os.replace).
     Se il PC si spegne durante il salvataggio resta il file vecchio intero."""
-    tmp = path + ".tmp"
-    with _write_lock:
+    def _write(tmp: str):
         with open(tmp, "w", encoding=encoding, errors="surrogateescape", newline=newline) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+    _replace_atomic(path, _write)
+
+
+def write_bytes_atomic(path: str, data: bytes) -> None:
+    """Come write_text_atomic, per byte già pronti (es. quelli di encode_like)."""
+    def _write(tmp: str):
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    _replace_atomic(path, _write)
+
+
+def _replace_atomic(path: str, write: Callable[[str], None]) -> None:
+    tmp = path + ".tmp"
+    with _write_lock:
+        write(tmp)
         # Su Windows lo scambio fallisce per un attimo se un antivirus o un editor ha il file aperto
         for attempt in range(5):
             try:
@@ -79,6 +99,43 @@ def write_text_atomic(path: str, text: str, newline: Optional[str] = None, encod
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+NOT_TEXT_MSG = "Il file non è un testo modificabile."
+
+
+def read_text_keep_encoding(path: str):
+    """(testo, codifica) di un file da modificare: UTF-8 (anche con BOM), altrimenti cp1252 (Windows). ValueError se non
+    è testo. Prima si leggeva come UTF-8 sostituendo i byte non validi: salvando un file cp1252 dall'editor tutte le
+    lettere accentate diventavano "\ufffd". Gli a capo arrivano come "\n", come con open(..., "r")."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"\0" in data:
+        raise ValueError(NOT_TEXT_MSG)
+    for enc in (("utf-8-sig",) if data.startswith(b"\xef\xbb\xbf") else ("utf-8", "cp1252")):
+        try:
+            return data.decode(enc).replace("\r\n", "\n").replace("\r", "\n"), enc
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(NOT_TEXT_MSG)
+
+
+def encode_like(path: str, text: str) -> bytes:
+    """Testo pronto da scrivere con write_bytes_atomic, nella codifica del file che c'è già in path (UTF-8 se manca, se
+    non è testo o se il testo ha caratteri che quella codifica non ha). Gli a capo diventano quelli del sistema, come
+    con write_text_atomic: chi chiama non li deve convertire."""
+    enc = "utf-8"
+    if os.path.isfile(path):
+        try:
+            enc = read_text_keep_encoding(path)[1]
+        except ValueError:
+            pass
+    # Il segno BOM lo rimette la codifica: un pannello vecchio può rimandarlo all'inizio del testo
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\n", os.linesep)
+    try:
+        return text.encode(enc)
+    except UnicodeEncodeError:
+        return text.encode("utf-8")
 
 
 def write_json_atomic(path: str, data: Any, indent: int = 2, keep_backup: bool = False) -> None:

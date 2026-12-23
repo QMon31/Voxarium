@@ -1,8 +1,8 @@
 {
-  "version_code": 118,
-  "version_name": "4.13.12",
+  "version_code": 124,
+  "version_name": "4.14.0",
   "download_url": "/static/Controllo_Server_Minecraft.apk",
-  "release_notes": "v4.13.12: il codice dell'app non è più reso illeggibile (offuscamento tolto), per evitare l'avviso «app dannosa» di Google Play Protect; nessun cambiamento nelle funzioni.",
+  "release_notes": "v4.14.0: tre profili batteria per gli avvisi (Smart, Eco e 24/7): con Smart l'app resta in ascolto solo quando il server è acceso; impostazioni dell'app in una sezione propria, dalla rotella in alto; un avviso toccato apre la sezione giusta; «Ripristino completato» compare solo se il PC lo conferma; gli avvisi ripartono da soli dopo l'aggiornamento dell'app; widget più affidabile; segnala se il PC non riesce a salvare le impostazioni.",
   "min_sdk": 26,
   "target_sdk": 35
 }

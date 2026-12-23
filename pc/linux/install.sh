@@ -50,8 +50,10 @@ done
 cp "$SRC_DIR/install.sh" "$APP_DIR/install.sh"
 
 # 3. Python: ambiente separato con le librerie del programma, poi solo i moduli compilati (come su Windows)
-if [ ! -x "$APP_DIR/venv/bin/python" ]; then
-    python3 -m venv "$APP_DIR/venv"
+# Dopo un aggiornamento della distribuzione con un Python nuovo venv/bin/python c'è ancora ma non trova più le librerie
+# (nemmeno pip): lo script si fermava qui e reinstallare non riparava il programma. Si rifà l'ambiente da capo.
+if ! "$APP_DIR/venv/bin/python" -m pip --version >/dev/null 2>&1; then
+    python3 -m venv --clear "$APP_DIR/venv"
 fi
 "$APP_DIR/venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_DIR/requirements.txt"
 "$APP_DIR/venv/bin/python" -m compileall -q -b -o 2 "$APP_DIR"/*.py "$APP_DIR/routes" >/dev/null

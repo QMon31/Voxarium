@@ -2794,11 +2794,12 @@ body.modal-open {
   .header-primary-btns {
     width: 100% !important;
     display: grid !important;
-    grid-template-columns: repeat(3, 1fr) !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
     gap: 6px !important;
   }
 
   .header-primary-btns .btn {
+    min-width: 0 !important;   /* i 100px di #btn-stop lo facevano uscire dal riquadro sui telefoni stretti */
     min-height: 42px !important;
     font-size: 0.84rem !important;
     font-weight: 700 !important;
@@ -5298,7 +5299,7 @@ body.drawer-open {
 }
 .instances-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 16px;
 }
 .instance-card {
@@ -5338,6 +5339,7 @@ body.drawer-open {
 
 .instance-card-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   justify-content: flex-end;
@@ -5980,4 +5982,11 @@ body.drawer-open {
   font-size: 1.4rem;
   line-height: 1;
   cursor: pointer;
+}
+
+/* Avvisi di un backup finito (copia su Drive non riuscita, file non letti) */
+.backup-end-warning {
+  color: #e3b35a;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
 }

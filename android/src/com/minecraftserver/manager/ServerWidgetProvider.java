@@ -20,6 +20,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 public class ServerWidgetProvider extends AppWidgetProvider {
 
@@ -40,7 +41,16 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         for (int widgetId : appWidgetIds) {
             updateAppWidget(context, appWidgetManager, widgetId);
         }
-        fetchServerStatusAsync(context);
+        // Risparmio batteria: evita risvegli radio ogni 30 min quando lo schermo è spento
+        // (il widget si aggiorna comunque subito alla ricezione di avvisi ntfy o al tocco)
+        boolean interactive = true;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) interactive = pm.isInteractive();
+        } catch (Exception ignored) {}
+        if (interactive) {
+            fetchServerStatusAsync(context);
+        }
     }
 
     @Override
@@ -94,6 +104,9 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         stopIntent.setAction(ACTION_WIDGET_STOP);
         views.setOnClickPendingIntent(R.id.widget_btn_stop, getBroadcastIntent(context, 103, stopIntent));
 
+        // Ultimo stato letto: prima ogni ridisegno (ogni 30 minuti, spesso a schermo spento e senza rilettura) lo
+        // cancellava e il widget mostrava "--"
+        applyLastState(context, views);
         appWidgetManager.updateAppWidget(appWidgetId, views);
     }
 
@@ -226,6 +239,21 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         if (ids != null && ids.length > 0) fetchServerStatusAsync(context);
     }
 
+    /** Server in pausa Eco nell'ultima lettura riuscita di fetchServerStatus. */
+    private static volatile boolean sLastEcoSleeping = false;
+
+    /**
+     * Profilo Smart: il server è acceso (avvio, online, riavvio) e non in pausa Eco? 1 sì, 0 no, -1 PC non raggiunto.
+     * Da un thread in background; aggiorna anche il widget.
+     */
+    static int fetchServerActivity(Context context) {
+        String state = fetchServerStatus(context);
+        if (state == null) return -1;
+        boolean running = "ONLINE".equalsIgnoreCase(state) || "STARTING".equalsIgnoreCase(state)
+                || "RESTARTING".equalsIgnoreCase(state);
+        return (running && !sLastEcoSleeping) ? 1 : 0;
+    }
+
     /** Legge lo stato dal PC e aggiorna il widget (da un thread in background). Restituisce lo stato, o null se non risponde. */
     private static String fetchServerStatus(final Context context) {
         String state = null;
@@ -280,6 +308,7 @@ public class ServerWidgetProvider extends AppWidgetProvider {
                 // Server in pausa per la Modalità Eco (custode in ascolto sul PC): prima il widget diceva solo "spento"
                 JSONObject eco = json.optJSONObject("eco_mode");
                 boolean ecoSleeping = eco != null && eco.optBoolean("sleeping", false);
+                sLastEcoSleeping = ecoSleeping;
 
                 updateWidgetUI(context, state, ecoSleeping, playersOnline, maxPlayers, ramGb, tps);
             }
@@ -294,7 +323,9 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         return "STARTING".equalsIgnoreCase(state) || "STOPPING".equalsIgnoreCase(state) || "RESTARTING".equalsIgnoreCase(state);
     }
 
-    static void sendServerActionAsync(final Context context, final String endpoint, final String method, final String jsonBody) {
+    /** onSent: chiamato quando il comando è partito (o non può partire), per rilasciare il ricevitore del widget. */
+    static void sendServerActionAsync(final Context context, final String endpoint, final String method, final String jsonBody,
+                                      final Runnable onSent) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -325,6 +356,7 @@ public class ServerWidgetProvider extends AppWidgetProvider {
                     }
 
                     int respCode = conn.getResponseCode();
+                    boolean accepted = isAccepted(conn, respCode);
                     conn.disconnect();
 
                     if (respCode == 401 || respCode == 403) {
@@ -346,6 +378,7 @@ public class ServerWidgetProvider extends AppWidgetProvider {
                             os2.close();
                         }
                         int retryCode = retryConn.getResponseCode();
+                        accepted = isAccepted(retryConn, retryCode);
                         retryConn.disconnect();
                         if (retryCode == 401 || retryCode == 403) {
                             // PIN cambiato sul PC: il comando non è partito (prima non lo diceva niente)
@@ -354,23 +387,65 @@ public class ServerWidgetProvider extends AppWidgetProvider {
                         }
                     }
 
-                    // Il server impiega da qualche secondo a qualche minuto ad accendersi o spegnersi: lo stato si rilegge
-                    // ogni 3 s finché non è definitivo (per al massimo 3 minuti), così il widget non resta su STARTING/STOPPING.
-                    // Nei primi 10 s uno stato definitivo può essere ancora quello di prima del comando: si continua.
-                    long started = System.currentTimeMillis();
-                    boolean seenTransition = false;
-                    while (System.currentTimeMillis() - started < 180000L) {
-                        Thread.sleep(3000);
-                        String state = fetchServerStatus(context);
-                        if (isTransitionState(state)) {
-                            seenTransition = true;
-                        } else if (state != null && (seenTransition || System.currentTimeMillis() - started > 10000L)) {
-                            break;
-                        }
-                    }
-                } catch (Exception ignored) {}
+                    // Profilo Smart: l'ascolto parte subito (dopo un tocco sul widget Android lo permette). Prima un crash
+                    // durante l'avvio si sapeva solo al controllo successivo, anche dopo 15 minuti
+                    if (accepted && !endpoint.endsWith("/stop")) ServerMonitorService.onServerStateObserved(context, true);
+                    MonitorPollJobService.scheduleFollow(context);
+                } catch (Exception e) {
+                    // Risposta non arrivata: il comando può essere partito lo stesso, lo stato vero lo legge il job
+                    MonitorPollJobService.scheduleFollow(context);
+                } finally {
+                    if (onSent != null) onSent.run();
+                }
             }
         }).start();
+    }
+
+    /** Comando accettato dal PC (che risponde 200 con {"status": "error"} quando non può eseguirlo). */
+    private static boolean isAccepted(HttpURLConnection conn, int code) {
+        if (code < 200 || code >= 300) return false;
+        try {
+            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) sb.append(line);
+            reader.close();
+            return !"error".equals(new JSONObject(sb.toString()).optString("status", ""));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Dopo un comando (da MonitorPollJobService). Il server impiega da qualche secondo a qualche minuto ad accendersi o
+     * spegnersi: lo stato si rilegge ogni 3 s finché non è definitivo (per al massimo 3 minuti), così il widget non resta
+     * su STARTING/STOPPING. Nei primi 10 s uno stato definitivo può essere ancora quello di prima del comando: si continua.
+     */
+    static void followServerState(Context context, long startedAt, BooleanSupplier cancelled) {
+        boolean seenTransition = false;
+        boolean reportedActive = false;
+        while (!cancelled.getAsBoolean()) {
+            String state = fetchServerStatus(context);
+            if (cancelled.getAsBoolean()) return;
+            long elapsed = System.currentTimeMillis() - startedAt;
+            if (isTransitionState(state)) {
+                seenTransition = true;
+                // STOPPING non si comunica: può essere la prima metà di un riavvio, e l'ascolto si spegnerebbe
+                if (!reportedActive && !"STOPPING".equalsIgnoreCase(state)) {
+                    reportedActive = true;
+                    ServerMonitorService.onServerStateObserved(context, true);
+                }
+            } else if (state != null && (seenTransition || elapsed > 10000L)) {
+                ServerMonitorService.onServerStateObserved(context, "ONLINE".equalsIgnoreCase(state) && !sLastEcoSleeping);
+                return;
+            }
+            if (elapsed < 0 || elapsed >= 180000L) return;
+            try {
+                Thread.sleep(3000);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
     }
 
     /**
@@ -383,11 +458,9 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         int[] allWidgetIds = appWidgetManager.getAppWidgetIds(new ComponentName(context, ServerWidgetProvider.class));
         if (allWidgetIds == null || allWidgetIds.length == 0) return;
         I18n.ensure(context);
+        saveLastState(context, authRejected ? STATE_PIN_REJECTED : STATE_UNREACHABLE, false, 0, 0, 0.0, 0.0);
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_server_control);
-        views.setTextViewText(R.id.widget_status_pill, I18n.t(authRejected ? "widget.pin_da_aggiornare" : "widget.non_raggiungibile"));
-        views.setTextColor(R.id.widget_status_pill, Color.parseColor("#9a9ca2"));
-        views.setTextViewText(R.id.widget_players, I18n.t("widget.giocatori"));
-        views.setTextViewText(R.id.widget_ram, "RAM: -- GB");
+        applyLastState(context, views);
         for (int widgetId : allWidgetIds) {
             appWidgetManager.partiallyUpdateAppWidget(widgetId, views);
         }
@@ -416,7 +489,55 @@ public class ServerWidgetProvider extends AppWidgetProvider {
         views.setTextViewText(R.id.widget_btn_restart, I18n.t("ui.riavvia"));
         views.setTextViewText(R.id.widget_btn_stop, I18n.t("widget.ferma"));
 
+        saveLastState(context, state, ecoSleeping, playersOnline, maxPlayers, ramGb, tps);
+        applyLastState(context, views);
+
+        for (int widgetId : allWidgetIds) {
+            appWidgetManager.partiallyUpdateAppWidget(widgetId, views);
+        }
+    }
+
+    // Ultimo stato mostrato, salvato perché Android ridisegna il widget da zero (e il processo intanto può essere chiuso)
+    private static final String STATE_UNREACHABLE = "UNREACHABLE";
+    private static final String STATE_PIN_REJECTED = "PIN_REJECTED";
+    private static final String PREF_WIDGET_STATE = "widget_last_state";
+    /** Oltre 2 ore non si mostra più: meglio "--" di un "Online" della sera prima. */
+    private static final long LAST_STATE_MAX_AGE_MS = 2L * 3600L * 1000L;
+
+    private static void saveLastState(Context context, String state, boolean ecoSleeping, int playersOnline, int maxPlayers,
+                                      double ramGb, double tps) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("state", state).put("eco", ecoSleeping).put("players", playersOnline).put("max", maxPlayers)
+                    .put("ram", ramGb).put("tps", tps).put("at", System.currentTimeMillis());
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(PREF_WIDGET_STATE, o.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** Scrive nel widget l'ultimo stato salvato, nella lingua attuale. Senza uno stato recente restano i testi del layout. */
+    private static void applyLastState(Context context, RemoteViews views) {
+        JSONObject o;
+        try {
+            o = new JSONObject(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(PREF_WIDGET_STATE, "{}"));
+        } catch (Exception e) {
+            return;
+        }
+        String state = o.optString("state", "");
+        if (state.isEmpty() || Math.abs(System.currentTimeMillis() - o.optLong("at", 0L)) > LAST_STATE_MAX_AGE_MS) return;
         I18n.ensure(context);
+        boolean pinRejected = STATE_PIN_REJECTED.equals(state);
+        if (pinRejected || STATE_UNREACHABLE.equals(state)) {
+            views.setTextViewText(R.id.widget_status_pill, I18n.t(pinRejected ? "widget.pin_da_aggiornare" : "widget.non_raggiungibile"));
+            views.setTextColor(R.id.widget_status_pill, Color.parseColor("#9a9ca2"));
+            views.setTextViewText(R.id.widget_players, I18n.t("widget.giocatori"));
+            views.setTextViewText(R.id.widget_ram, "RAM: -- GB");
+            return;
+        }
+        boolean ecoSleeping = o.optBoolean("eco", false);
+        int playersOnline = o.optInt("players", 0);
+        int maxPlayers = o.optInt("max", 20);
+        double ramGb = o.optDouble("ram", 0.0);
+        double tps = o.optDouble("tps", 0.0);
         boolean paused = ecoSleeping && !"ONLINE".equalsIgnoreCase(state) && !isTransitionState(state);
         views.setTextViewText(R.id.widget_status_pill, paused ? I18n.t("app.in_pausa") : stateLabel(state));
         if (paused) {
@@ -433,9 +554,5 @@ public class ServerWidgetProvider extends AppWidgetProvider {
 
         views.setTextViewText(R.id.widget_players, "" + playersOnline + "/" + maxPlayers + " (" + String.format("%.1f", tps) + " TPS)");
         views.setTextViewText(R.id.widget_ram, "" + String.format("%.1f", ramGb) + " GB");
-
-        for (int widgetId : allWidgetIds) {
-            appWidgetManager.partiallyUpdateAppWidget(widgetId, views);
-        }
     }
 }

@@ -24,9 +24,11 @@ def api_store_search(q: str = "", query: str = "", loader: str = "", version: st
     verify_admin_access(request)
     server_dir = get_server_dir_path()
     active_inst = instance_manager.get_active_instance()
+    inst_loader = active_inst.get("server_type", "")
+    inst_version = active_inst.get("mc_version", "")
     eff_query = query or q or ""
-    eff_loader = loader or active_inst.get("server_type", "")
-    eff_version = game_version or version or active_inst.get("mc_version", "")
+    eff_loader = loader or inst_loader
+    eff_version = game_version or version or inst_version
     res = modrinth_store.search_modrinth(
         query=eff_query,
         loader=eff_loader,
@@ -36,7 +38,9 @@ def api_store_search(q: str = "", query: str = "", loader: str = "", version: st
         sort=sort,
         limit=limit,
         offset=offset,
-        server_dir=server_dir
+        server_dir=server_dir,
+        installed_loader=inst_loader,
+        installed_mc_version=inst_version
     )
     return res
 

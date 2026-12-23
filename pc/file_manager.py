@@ -4,7 +4,7 @@ import zipfile
 from typing import Dict, Any, Optional
 from datetime import datetime
 
-from platform_utils import write_text_atomic
+from platform_utils import encode_like, read_text_keep_encoding, write_bytes_atomic
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -120,16 +120,18 @@ def read_text_file(base_dir: str, rel_path: str, max_size_mb: int = 5) -> Dict[s
         return {"success": False, "error": f"File troppo grande per l'editor web ({format_file_size(size)}, max {max_size_mb} MB)."}
 
     try:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content, encoding = read_text_keep_encoding(file_path)
         return {
             "success": True,
             "rel_path": rel_path,
             "filename": os.path.basename(file_path),
             "size": size,
             "size_formatted": format_file_size(size),
-            "content": content
+            "content": content,
+            "encoding": encoding
         }
+    except ValueError as e:
+        return {"success": False, "error": str(e)}   # non è testo: aprendolo e salvandolo si rovinerebbe
     except Exception as e:
         return {"success": False, "error": f"Errore lettura file: {e}"}
 
@@ -140,6 +142,8 @@ def save_text_file(base_dir: str, rel_path: str, content: str) -> Dict[str, Any]
         return {"success": False, "error": "Percorso file non valido."}
 
     try:
+        # Stessa codifica del file che c'è già: prima un file di Windows (cp1252) perdeva tutte le lettere accentate
+        data = encode_like(file_path, content)
         # Create safety backup .bak if file already exists
         bak_ok = False
         if os.path.isfile(file_path):
@@ -150,7 +154,7 @@ def save_text_file(base_dir: str, rel_path: str, content: str) -> Dict[str, Any]
                 pass
 
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        write_text_atomic(file_path, content)
+        write_bytes_atomic(file_path, data)
 
         msg = "File salvato con successo (creato backup .bak)!" if bak_ok else "File salvato con successo (backup .bak non creato)."
         return {"success": True, "message": msg}

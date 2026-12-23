@@ -115,7 +115,9 @@ namespace MinecraftControlCenterInstaller
             new[] { "Configurazione avvio automatico con Windows...", "Setting up automatic startup with Windows...", "Configurando el inicio automático con Windows...", "Configuration du démarrage automatique avec Windows...", "Autostart mit Windows wird eingerichtet...", "Configurando a inicialização automática com o Windows..." },
             new[] { "Registrazione disinstallatore in Windows...", "Registering the uninstaller in Windows...", "Registrando el desinstalador en Windows...", "Enregistrement du programme de désinstallation dans Windows...", "Deinstallationsprogramm wird in Windows registriert...", "Registrando o desinstalador no Windows..." },
             new[] { "Completato!", "Done!", "¡Completado!", "Terminé !", "Fertig!", "Concluído!" },
-            new[] { "Nota durante l'installazione: {0}", "Note during setup: {0}", "Aviso durante la instalación: {0}", "Remarque pendant l'installation : {0}", "Hinweis während der Installation: {0}", "Aviso durante a instalação: {0}" },
+            new[] { "Installazione non riuscita: {0}", "Setup failed: {0}", "La instalación no se pudo completar: {0}", "Échec de l'installation : {0}", "Installation fehlgeschlagen: {0}", "A instalação falhou: {0}" },
+            new[] { "Installazione non completata", "Setup not completed", "Instalación no completada", "Installation non terminée", "Installation nicht abgeschlossen", "Instalação não concluída" },
+            new[] { "L'installazione si è fermata per un errore. Risolvi il problema indicato e ripetila: server, PIN e impostazioni non sono stati toccati.", "Setup stopped because of an error. Fix the reported problem and run it again: servers, PIN and settings have not been touched.", "La instalación se detuvo por un error. Resuelve el problema indicado y repítela: servidores, PIN y ajustes no se han tocado.", "L'installation s'est arrêtée à cause d'une erreur. Corrigez le problème indiqué et relancez-la : serveurs, PIN et paramètres n'ont pas été touchés.", "Die Installation wurde wegen eines Fehlers abgebrochen. Behebe das angezeigte Problem und starte sie erneut: Server, PIN und Einstellungen wurden nicht verändert.", "A instalação parou por causa de um erro. Resolva o problema indicado e repita-a: servidores, PIN e configurações não foram alterados." },
             new[] { "File del programma non aggiornati perché in uso: {0}. Riavvia il PC e ripeti l'aggiornamento.", "Program files not updated because they are in use: {0}. Restart the PC and run the update again.", "Archivos del programa no actualizados porque están en uso: {0}. Reinicia el PC y repite la actualización.", "Fichiers du programme non mis à jour car ils sont utilisés : {0}. Redémarrez le PC et relancez la mise à jour.", "Programmdateien nicht aktualisiert, weil sie verwendet werden: {0}. Starte den PC neu und wiederhole das Update.", "Arquivos do programa não atualizados porque estão em uso: {0}. Reinicie o PC e repita a atualização." },
             new[] { "Installazione", "Setup", "Instalación", "Installation", "Installation", "Instalação" },
 
@@ -221,6 +223,8 @@ namespace MinecraftControlCenterInstaller
 
         public static DialogResult ShowMessage(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
         {
+            // --silent: nessuno può premere OK e l'installazione restava ferma per sempre; l'esito è il codice di uscita
+            if (Program.IsSilentMode) return DialogResult.OK;
             return MessageBox.Show(T(text), T(caption), buttons, icon);
         }
 

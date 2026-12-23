@@ -326,6 +326,18 @@ function showToast(message, type = 'info', durationMs = 3500) {
   }, durationMs);
 }
 
+// I primi nomi di un elenco, poi solo quanti altri: un messaggio con decine di voci copriva lo schermo
+function shortList(names, max) {
+  const first = names.slice(0, max).join(', ');
+  return names.length > max ? t('msg.elenco_e_altri', first, names.length - max) : first;
+}
+
+// Etichetta per le versioni di prova di Modrinth (vuota per quelle stabili)
+function versionTypeBadge(type) {
+  return type === 'beta' || type === 'alpha'
+    ? ` <span class="badge badge-amber" style="font-size: 0.66rem; padding: 1px 6px;">${type}</span>` : '';
+}
+
 async function checkPcUpdate(force = false) {
   try {
     const res = await fetch(force ? '/api/pc-update/check' : '/api/pc-update/status', { method: force ? 'POST' : 'GET' });
@@ -612,7 +624,7 @@ function initWebSocket() {
         if (msg.chat && Array.isArray(msg.chat)) {
           const chatBox = document.getElementById('chat-stream-box');
           chatBox.innerHTML = '';
-          msg.chat.forEach(renderChatMessage);
+          msg.chat.forEach(m => renderChatMessage(m));
         }
         if (msg.errors && Array.isArray(msg.errors)) {
           renderErrorsFeed(msg.errors);
@@ -658,7 +670,7 @@ function initWebSocket() {
         if (msg.seq) lastLogSeq = msg.seq;
         appendLogLine(msg.data !== undefined ? msg.data : msg.line);
       } else if (msg.type === 'chat') {
-        renderChatMessage(msg.data);
+        renderChatMessage(msg.data, true);
       } else if (msg.type === 'clear_chat') {
         clearChatUi();
       } else if (msg.type === 'whitelist_status') {
@@ -1449,6 +1461,12 @@ function renderFullStatus(data) {
     updateHostOnlyVisibility(data.is_local_client);
   }
 
+  // Server attivo cambiato (da qui, dal telefono o dopo una creazione): i dati caricati sono di quello di prima
+  if (data.server_dir) {
+    if (knownServerDir && knownServerDir !== data.server_dir) reloadAfterServerChange();
+    knownServerDir = data.server_dir;
+  }
+
   // Sync quick commands bar server state pill
   const quickStatus = document.getElementById('cmd-quick-server-status');
   if (quickStatus) {
@@ -1573,20 +1591,23 @@ function renderFullStatus(data) {
 
   // 2. Crash Banner
   const crashBanner = document.getElementById('crash-banner');
-  if (data.state === 'CRASHED' || (data.crash_protection && data.crash_protection.countdown > 0)) {
-    crashBanner.style.display = 'flex';
-    const countdownVal = document.getElementById('crash-countdown-val');
-    const crashDesc = document.getElementById('crash-desc');
-    if (data.crash_protection.paused) {
-      document.getElementById('crash-title').textContent = t('banner.crash_loop_rilevato_auto_riavvio');
-      crashDesc.textContent = t('banner.troppi_crash_consecutivi_controlla_sezione');
+  const cp = data.crash_protection || {};
+  if (crashBanner) {
+    if (data.state === 'CRASHED' || cp.countdown > 0) {
+      crashBanner.style.display = 'flex';
+      const crashTitle = document.getElementById('crash-title');
+      const crashDesc = document.getElementById('crash-desc');
+      if (cp.paused) {
+        if (crashTitle) crashTitle.textContent = t('banner.crash_loop_rilevato_auto_riavvio');
+        if (crashDesc) crashDesc.textContent = t('banner.troppi_crash_consecutivi_controlla_sezione');
+      } else {
+        const countdownSec = Number.isFinite(Number(cp.countdown)) ? Number(cp.countdown) : 0;
+        if (crashTitle) crashTitle.textContent = t('banner.server_si_chiuso_inaspettatamente_crash');
+        if (crashDesc) crashDesc.innerHTML = `${th('banner.riavvio_automatico_emergenza_tra')} <span id="crash-countdown-val">${countdownSec}</span> ${th('banner.secondi')}`;
+      }
     } else {
-      document.getElementById('crash-title').textContent = t('banner.server_si_chiuso_inaspettatamente_crash');
-      countdownVal.textContent = data.crash_protection.countdown;
-      crashDesc.innerHTML = `${th('banner.riavvio_automatico_emergenza_tra')} <span id="crash-countdown-val">${data.crash_protection.countdown}</span> ${th('banner.secondi')}`;
+      crashBanner.style.display = 'none';
     }
-  } else {
-    crashBanner.style.display = 'none';
   }
 
   // 2b. Server Dir Warning Banner
@@ -1898,7 +1919,7 @@ async function fetchChatHistory(isManual = false) {
           if (data.messages.length === 0) {
             chatBox.innerHTML = `<div class="chat-empty"><p>${th('ui.nessun_messaggio_recente_invia_saluto')}</p></div>`;
           } else {
-            data.messages.forEach(renderChatMessage);
+            data.messages.forEach(m => renderChatMessage(m));
           }
           chatBox.scrollTop = chatBox.scrollHeight;
         }
@@ -1990,7 +2011,9 @@ function clearChatUi() {
   }
 }
 
-function renderChatMessage(msg) {
+// isNew: messaggio appena arrivato. Lo storico (apertura del pannello, riconnessione) non conta tra i non letti:
+// prima veniva contato due volte all'apertura e di nuovo a ogni riconnessione
+function renderChatMessage(msg, isNew = false) {
   const chatBox = document.getElementById('chat-stream-box');
   if (!chatBox) return;
   const empty = chatBox.querySelector('.chat-empty');
@@ -2042,7 +2065,7 @@ function renderChatMessage(msg) {
 
   // Track unread if not currently on tab-chat
   const activeTab = localStorage.getItem('mc_active_tab') || 'home';
-  if (activeTab !== 'tab-chat' && msg.type !== 'host') {
+  if (isNew && activeTab !== 'tab-chat' && msg.type !== 'host') {
     unreadChatCount++;
     const badge = document.getElementById('snav-chat-count');
     if (badge) {
@@ -3168,10 +3191,12 @@ async function openSettingsModal() {
     autoRow.style.display = isMobileClient ? 'none' : 'block';
   }
 
+  let configRead = false;
   try {
     const res = await fetch('/api/config');
     if (res.ok) {
       const cfg = await res.json();
+      configRead = true;
       document.getElementById('cfg-server-dir').value = cfg.server_dir || '';
       document.getElementById('cfg-server-run-bat').value = cfg.server_run_bat || '';
       document.getElementById('cfg-server-port').value = cfg.server_port || '';
@@ -3205,6 +3230,11 @@ async function openSettingsModal() {
       if (pushTopicInput) pushTopicInput.value = cfg.push_topic || '';
     }
   } catch (e) {}
+  // Senza i valori veri la finestra non si apre: salvandola vuota si scollegava il server
+  if (!configRead) {
+    showToast(t('msg.impossibile_leggere_impostazioni'), 'error');
+    return;
+  }
 
   // Fetch Windows autostart state only on PC
   if (!isMobileClient) {
@@ -3260,14 +3290,10 @@ async function saveSettings(e) {
     server_dir: document.getElementById('cfg-server-dir').value.trim(),
     server_run_bat: document.getElementById('cfg-server-run-bat').value.trim(),
     server_port: parseInt(document.getElementById('cfg-server-port').value, 10),
-    web_port: 8080,
     scheduled_restart_enabled: schedChk ? schedChk.checked : true,
     scheduled_restart_interval_minutes: parseInt(document.getElementById('cfg-restart-interval').value, 10),
     chat_warnings_enabled: document.getElementById('cfg-chat-warnings').checked,
     auto_restart_crash: document.getElementById('cfg-auto-restart-crash').checked,
-    crash_retry_delay_seconds: 8,
-    max_crashes_in_window: 3,
-    crash_window_seconds: 900,
     require_pin_for_remote: reqPinChk ? reqPinChk.checked : true,
     // Vuoto = lascia quello attuale (undefined non viene inviato)
     push_topic: (pushTopicInput && pushTopicInput.value.trim()) ? pushTopicInput.value.trim() : undefined
@@ -3753,6 +3779,8 @@ function renderBackupStatus(backup) {
   }
 
   if (backup.active) {
+    backupWatching = true;
+    lastNotifiedBackup = '';
     // Backup in progress!
     if (idleView) idleView.style.display = 'none';
     if (progressView) progressView.style.display = 'block';
@@ -3784,6 +3812,7 @@ function renderBackupStatus(backup) {
         rBox.style.display = 'block';
         if (rTitle) rTitle.textContent = backup.status;
         if (rBar) rBar.style.width = `${pct}%`;
+        if (rBar) rBar.style.background = '#7cb342';
         if (rPct) rPct.textContent = `${pct}%`;
         if (rFiles) rFiles.textContent = backup.current_file ? `File: ${backup.current_file}` : t('msg.file_estratti_2', backup.files_processed || 0);
         if (rTime && backup.elapsed_seconds) rTime.textContent = `${backup.elapsed_seconds}s`;
@@ -3838,7 +3867,13 @@ function renderBackupStatus(backup) {
     if (cancelBtn) cancelBtn.style.display = 'none';
     if (closeBtn) closeBtn.textContent = t('stopdlg.chiudi');
 
-    if (backup.percent === 100) {
+    const isRestoreEnd = backup.operation === 'restore';
+    // Riuscito solo con la data di fine e senza errori: il 100% da solo non basta
+    const isCompleted = backup.percent === 100 && !!backup.completed_at && !backup.error;
+    if (isRestoreEnd) renderRestoreEnd(backup, isCompleted);
+    notifyBackupEnd(backup, isCompleted);
+
+    if (isCompleted && !isRestoreEnd) {
       if (idleView) idleView.style.display = 'none';
       if (progressView) progressView.style.display = 'block';
       if (startBtn) {
@@ -3854,20 +3889,10 @@ function renderBackupStatus(backup) {
       if (backup.cloud_synced) {
         finMsg += `<br><span style="color: #9ccc65; font-size: 0.82rem;">${th('msg.sincronizzato_automaticamente_google_drive_cloud')}</span>`;
       }
-      const isRestoreCompleted = backup.status && backup.status.toLowerCase().includes('ripristino');
-      if (isRestoreCompleted) {
-        const rBox = document.getElementById('restore-progress-box');
-        const rTitle = document.getElementById('restore-status-title');
-        const rBar = document.getElementById('restore-progress-bar');
-        const rPct = document.getElementById('restore-pct');
-        if (rBox) {
-          rBox.style.display = 'block';
-          if (rTitle) rTitle.textContent = t('msg.ripristino_completato_successo');
-          if (rBar) rBar.style.width = '100%';
-          if (rPct) rPct.textContent = '100%';
-        }
-        showToast(t('msg.ripristino_server_completato_successo'), 'success');
-      }
+      // Copia su Drive non riuscita o file non letti: prima si vedeva solo "completato con successo"
+      backupWarnings(backup).forEach(w => {
+        finMsg += `<br><span class="backup-end-warning">⚠ ${escapeHtml(w)}</span>`;
+      });
 
       if (statusText) statusText.innerHTML = finMsg;
       if (currentFile) currentFile.textContent = t('msg.file_salvato_sul_desktop', backup.target_filename);
@@ -3878,14 +3903,6 @@ function renderBackupStatus(backup) {
       if (timeStat) timeStat.textContent = formatElapsedHuman(backup.elapsed_seconds);
       if (pctMetric) pctMetric.textContent = '100%';
       if (downloadRow) downloadRow.style.display = 'block';
-    } else if (backup.error) {
-      if (idleView) idleView.style.display = 'block';
-      if (progressView) progressView.style.display = 'none';
-      if (startBtn) startBtn.style.display = 'inline-flex';
-      if (downloadRow) downloadRow.style.display = 'none';
-      if (backup.error !== "Operazione annullata dall'utente.") {
-        showToast(t('msg.errore_operazione_backup', backup.error), "error");
-      }
     } else {
       if (idleView) idleView.style.display = 'block';
       if (progressView) progressView.style.display = 'none';
@@ -3896,6 +3913,69 @@ function renderBackupStatus(backup) {
 }
 
 let backupPollingTimer = null;
+let backupWatching = false;     // un'operazione è stata vista in corso da questa pagina: alla fine si avvisa, una volta sola
+let lastNotifiedBackup = '';
+
+// Avvisi di un backup finito: copia su Google Drive non riuscita, file non letti e quindi non salvati
+function backupWarnings(backup) {
+  const out = [];
+  if (backup.cloud_error) out.push(t('msg.backup_copia_cloud_fallita', backup.cloud_error));
+  const skipped = backup.skipped_files || [];
+  if (skipped.length) out.push(t('msg.backup_file_saltati', skipped.length, shortList(skipped, 5)));
+  return out;
+}
+
+// Riquadro del ripristino a operazione finita: riuscito, annullato o con l'errore mandato dal PC
+function renderRestoreEnd(backup, isCompleted) {
+  const box = document.getElementById('restore-progress-box');
+  const title = document.getElementById('restore-status-title');
+  const bar = document.getElementById('restore-progress-bar');
+  const pct = document.getElementById('restore-pct');
+  const details = document.getElementById('restore-files-stat');
+  if (!box || !(isCompleted || backup.error)) return;
+  const cancelled = backup.error === "Operazione annullata dall'utente.";
+  box.style.display = 'block';
+  if (title) title.textContent = isCompleted ? t('msg.ripristino_completato_successo') : t('msg.ripristino_non_riuscito');
+  if (bar) {
+    bar.style.width = `${backup.percent || 0}%`;
+    bar.style.background = isCompleted ? '#7cb342' : '#e5566f';
+  }
+  if (pct) pct.textContent = `${backup.percent || 0}%`;
+  if (details) details.textContent = isCompleted || cancelled ? (backup.status || '') : backup.error;
+}
+
+// Messaggio di fine, solo per un'operazione seguita da questa pagina: prima ricompariva a ogni ricarica e a ogni
+// apertura della finestra, e alla fine di un ripristino arrivava due volte
+function notifyBackupEnd(bData, isCompleted) {
+  if (!backupWatching || !(isCompleted || bData.error)) return;
+  const key = `${bData.operation}|${bData.completed_at || ''}|${bData.error || ''}`;
+  backupWatching = false;
+  if (key === lastNotifiedBackup) return;
+  lastNotifiedBackup = key;
+  if (!isCompleted) {
+    if (bData.error === "Operazione annullata dall'utente.") return;
+    showToast(t(bData.operation === 'restore' ? 'msg.errore_ripristino' : 'msg.errore_operazione_backup', bData.error), 'error', 12000);
+    return;
+  }
+  if (bData.operation === 'restore') {
+    showToast(t('msg.ripristino_completato_successo'), 'success');
+    return;
+  }
+  const warnings = backupWarnings(bData);
+  if (warnings.length) {
+    showToast(`${t('msg.backup_completato_con_avvisi')} ${warnings.join(' ')}`, 'warning', 15000);
+  } else {
+    showToast(t('msg.backup_server_completato_successo', formatSizeHuman(bData.processed_mb)), 'success');
+  }
+  if (window.Notification && Notification.permission === 'granted') {
+    try {
+      new Notification(t('msg.backup_server_completato'), {
+        body: warnings.length ? warnings.join(' ') : t('msg.backup_terminato_successo', formatSizeHuman(bData.processed_mb)),
+        icon: '/static/minecraft_block.png'
+      });
+    } catch (_) {}
+  }
+}
 
 function startBackupPolling() {
   if (backupPollingTimer) clearInterval(backupPollingTimer);
@@ -3905,26 +3985,7 @@ function startBackupPolling() {
       if (res.ok) {
         const bData = await res.json();
         renderBackupStatus(bData);
-        if (!bData.active) {
-          stopBackupPolling();
-          if (bData.percent === 100 && bData.completed_at && bData.completed_at !== window._lastWebNotifiedBackup) {
-            window._lastWebNotifiedBackup = bData.completed_at;
-            // Anche alla fine di un ripristino: prima compariva "Backup completato"
-            if (bData.operation === 'restore') {
-              showToast(t('msg.ripristino_completato_successo'), 'success');
-            } else {
-              showToast(t('msg.backup_server_completato_successo', formatSizeHuman(bData.processed_mb)), 'success');
-            }
-            if (bData.operation !== 'restore' && window.Notification && Notification.permission === 'granted') {
-              try {
-                new Notification(t('msg.backup_server_completato'), {
-                  body: t('msg.backup_terminato_successo', formatSizeHuman(bData.processed_mb)),
-                  icon: '/static/minecraft_block.png'
-                });
-              } catch (_) {}
-            }
-          }
-        }
+        if (!bData.active) stopBackupPolling();
       }
     } catch (e) {
       console.warn("Poll backup error:", e);
@@ -4082,6 +4143,7 @@ async function triggerServerBackup() {
       body: JSON.stringify({ copy_to_cloud: !!copyCloud })
     });
     if (ok && data.status !== 'error') {
+      backupWatching = true;
       startBackupPolling();
       showToast(t('msg.creazione_backup_avviata_background'), "info");
     } else {
@@ -4187,11 +4249,36 @@ function abortManagedDownload() {
 }
 
 async function downloadDesktopBackupDirectly() {
-  return startManagedDownload('/api/backup/download', (currentBackupData && currentBackupData.target_filename) || 'Backup_Server_Mc.zip');
+  return downloadBackup('desktop', (currentBackupData && currentBackupData.target_filename) || 'Backup_Server_Mc.zip', '/api/backup/download');
 }
 
 async function downloadBackupItem(id, filename) {
-  return startManagedDownload(`/api/backup/download-item?id=${encodeURIComponent(id)}`, filename || 'Backup_Server_Mc.zip');
+  return downloadBackup(id, filename || 'Backup_Server_Mc.zip', `/api/backup/download-item?id=${encodeURIComponent(id)}`);
+}
+
+// Il file lo scarica il browser, direttamente sul disco, con un biglietto valido una volta sola: prima il pannello teneva
+// tutto l'archivio in memoria e con i backup grandi la pagina si bloccava. fallbackUrl: metodo di prima, se il
+// programma sul PC non ha i biglietti
+async function downloadBackup(id, filename, fallbackUrl) {
+  try {
+    const res = await fetch('/api/backup/download-ticket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id })
+    });
+    if (res.status === 404 || res.status === 405) return startManagedDownload(fallbackUrl, filename);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ticket) throw new Error(data.detail || `HTTP ${res.status}`);
+    const a = document.createElement('a');
+    a.href = `/api/backup/download-item?ticket=${encodeURIComponent(data.ticket)}`;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast(t('msg.download_avviato_browser', filename), 'success');
+  } catch (err) {
+    showToast(t('msg.errore_durante_download', err.message || err), 'error');
+  }
 }
 
 async function startManagedDownload(url, filename) {
@@ -4212,8 +4299,9 @@ async function startManagedDownload(url, filename) {
   if (pPct) pPct.textContent = '0%';
   if (pTxt) pTxt.textContent = t('msg.connessione_scaricare', filename);
 
-  activeDownloadAbortController = new AbortController();
-  const signal = activeDownloadAbortController.signal;
+  const controller = new AbortController();
+  activeDownloadAbortController = controller;
+  const signal = controller.signal;
 
   try {
     const response = await fetch(url, { signal });
@@ -4265,7 +4353,8 @@ async function startManagedDownload(url, filename) {
       alert(t('msg.errore_durante_download', err.message || err));
     }
   } finally {
-    activeDownloadAbortController = null;
+    // Solo il proprio: prima un download annullato per farne partire un altro toglieva "Blocca" anche al secondo
+    if (activeDownloadAbortController === controller) activeDownloadAbortController = null;
     setTimeout(() => {
       if (activeCard && !activeDownloadAbortController) {
         activeCard.style.display = 'none';
@@ -5907,7 +5996,7 @@ function renderMods() {
     const dupBadge = m.is_duplicate ? `<span class="badge" style="font-size:0.68rem; padding:1px 6px; background:rgba(245,158,11,0.18); color:#d9a441; border:1px solid rgba(245,158,11,0.35);" title="${dupTitle}">${th('ui.conflitto_duplicato')}</span>` : '';
 
     const upd = m.update_info || availableModUpdates[m.filename];
-    const updBadge = upd ? `<span class="badge" style="font-size:0.68rem; padding:1px 7px; background:rgba(245,158,11,0.2); color:#e3b35a; border:1px solid rgba(245,158,11,0.4);" title="${th('ui.nuova_versione', escapeHtml(upd.version_number), escapeHtml(upd.new_filename))}">${th('msg.aggiornamento_vx', escapeHtml(upd.version_number))}</span>` : '';
+    const updBadge = upd ? `<span class="badge" style="font-size:0.68rem; padding:1px 7px; background:rgba(245,158,11,0.2); color:#e3b35a; border:1px solid rgba(245,158,11,0.4);" title="${th('ui.nuova_versione', escapeHtml(upd.version_number), escapeHtml(upd.new_filename))}">${th('msg.aggiornamento_vx', escapeHtml(upd.version_number))}</span>${versionTypeBadge(upd.version_type)}` : '';
     const updBtn = upd ? `<button class="btn-mod-update" onclick="updateSingleMod('${escapeJsAttr(m.filename)}', this)" title="${th('msg.aggiorna_alla_versione_vx', escapeHtml(upd.version_number), escapeHtml(upd.new_filename))}">${th('ui.aggiorna')}</button>` : '';
 
     return `
@@ -6260,6 +6349,7 @@ async function handleModFilesSelect(fileList) {
 
   let successCount = 0;
   let lastErr = null;
+  const failedNames = [];
   for (const f of jarFiles) {
     try {
       const res = await fetch('/api/mods/upload_file?name=' + encodeURIComponent(f.name), {
@@ -6272,10 +6362,12 @@ async function handleModFilesSelect(fileList) {
       } else {
         const errData = await res.json().catch(() => ({}));
         lastErr = errData.detail || errData.message;
+        failedNames.push(f.name);
       }
     } catch (e) {
       console.error('Errore upload mod:', f.name, e);
       lastErr = e.message;
+      failedNames.push(f.name);
     }
   }
 
@@ -6296,7 +6388,10 @@ async function handleModFilesSelect(fileList) {
     if (currentServerState === 'ONLINE') {
       notifyModsRestartRequired();
     }
-    if (typeof showToast === 'function') {
+    if (failedNames.length > 0) {
+      // Prima, se almeno una mod andava a buon fine, quelle non caricate non si vedevano da nessuna parte
+      showToast(t('msg.mod_installate_parziale', successCount, jarFiles.length, shortList(failedNames, 5), lastErr || t('msg.operazione_fallita')), 'warning', 12000);
+    } else {
       showToast(t('msg.installate_successo_mod_sul_server', successCount), 'success');
     }
     await loadModsList();
@@ -6370,6 +6465,9 @@ async function openModsFolderOnPc() {
 // TAB 7: GESTIONE SERVER PROPERTIES (PC ONLY)
 // =========================================================
 let currentServerProperties = {};
+let propertiesLoaded = false;       // false finché le proprietà del server attivo non sono state lette
+let propertiesInstanceId;           // server di cui sono quelle mostrate (vedi fetchActiveInstanceId)
+let propertiesLoadSeq = 0;
 let isPropertiesRawMode = false;
 
 function getCheckboxVal(id, defaultVal = 'false') {
@@ -6393,10 +6491,15 @@ function setInputVal(id, val) {
 }
 
 async function loadServerProperties(isManual = false) {
+  const seq = ++propertiesLoadSeq;
   try {
+    const instanceId = await fetchActiveInstanceId();
     const res = await fetch('/api/server/properties');
     if (res.ok) {
       const data = await res.json();
+      if (seq !== propertiesLoadSeq) return;   // nel frattempo ne è partita un'altra (es. cambio di server)
+      propertiesInstanceId = instanceId;
+      propertiesLoaded = true;
       currentServerProperties = data.properties || {};
       populatePropertiesForm(currentServerProperties);
       const rawTextarea = document.getElementById('properties-raw-text');
@@ -6430,13 +6533,32 @@ async function loadServerProperties(isManual = false) {
   }
 }
 
+// Fino a Minecraft 1.13 difficoltà e modalità sono numeri: il menu mostra il nome, nel file resta il numero (prima il
+// menu restava vuoto e salvando si scriveva "gamemode=" senza valore)
+const PROP_NUMERIC_VALUES = {
+  difficulty: ['peaceful', 'easy', 'normal', 'hard'],
+  gamemode: ['survival', 'creative', 'adventure', 'spectator']
+};
+
+function propSelectFromFile(key, raw) {
+  return PROP_NUMERIC_VALUES[key][raw] || String(raw).toLowerCase();
+}
+
+function propSelectToFile(key, selected, original) {
+  // Valore del file che il menu non conosce e che l'utente non ha cambiato
+  if (!selected) return original !== undefined ? original : PROP_NUMERIC_VALUES[key][key === 'difficulty' ? 2 : 0];
+  if (original !== undefined && propSelectFromFile(key, original) === selected) return original;
+  if (/^\d+$/.test(original || '')) return String(PROP_NUMERIC_VALUES[key].indexOf(selected));
+  return selected;
+}
+
 function populatePropertiesForm(props) {
   // Gameplay
   const diffEl = document.getElementById('prop-difficulty');
-  if (diffEl) diffEl.value = props['difficulty'] || 'normal';
+  if (diffEl) diffEl.value = propSelectFromFile('difficulty', props['difficulty'] || 'normal');
 
   const gmEl = document.getElementById('prop-gamemode');
-  if (gmEl) gmEl.value = props['gamemode'] || 'survival';
+  if (gmEl) gmEl.value = propSelectFromFile('gamemode', props['gamemode'] || 'survival');
 
   setCheckbox('prop-hardcore', props['hardcore'] === 'true');
   setCheckbox('prop-pvp', props['pvp'] !== 'false');
@@ -6484,12 +6606,17 @@ async function saveServerProperties(andRestart = false) {
     await saveRawProperties(andRestart);
     return;
   }
+  // Mai lette (errore di rete, server appena cambiato): si salverebbero i valori predefiniti o quelli di un altro server
+  if (!propertiesLoaded) {
+    showToast(t('msg.proprieta_non_lette'), 'error');
+    return;
+  }
 
   const props = { ...currentServerProperties };
 
   // Gameplay
-  props['difficulty'] = getInputVal('prop-difficulty', 'normal');
-  props['gamemode'] = getInputVal('prop-gamemode', 'survival');
+  props['difficulty'] = propSelectToFile('difficulty', getInputVal('prop-difficulty', 'normal'), currentServerProperties['difficulty']);
+  props['gamemode'] = propSelectToFile('gamemode', getInputVal('prop-gamemode', 'survival'), currentServerProperties['gamemode']);
   props['hardcore'] = getCheckboxVal('prop-hardcore');
   props['pvp'] = getCheckboxVal('prop-pvp');
   props['allow-flight'] = getCheckboxVal('prop-allow-flight');
@@ -6560,7 +6687,7 @@ async function saveServerProperties(andRestart = false) {
     const res = await fetch('/api/server/properties', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ properties: props })
+      body: JSON.stringify({ properties: props, instance_id: propertiesInstanceId })
     });
     const data = await res.json();
     if (res.ok && data.status === 'ok') {
@@ -6593,7 +6720,11 @@ async function restorePropertiesBackup() {
   }
 
   try {
-    const res = await fetch('/api/server/properties/restore-backup', { method: 'POST' });
+    const res = await fetch('/api/server/properties/restore-backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instance_id: propertiesInstanceId })
+    });
     const data = await res.json();
     if (res.ok && data.status === 'ok') {
       if (typeof showToast === 'function') {
@@ -6666,13 +6797,17 @@ function clearPropSearch() {
 }
 
 async function saveRawProperties(andRestart = false) {
+  if (!propertiesLoaded) {
+    showToast(t('msg.proprieta_non_lette'), 'error');
+    return;
+  }
   const rawTextarea = document.getElementById('properties-raw-text');
   const rawText = rawTextarea ? rawTextarea.value : '';
   try {
     const res = await fetch('/api/server/properties', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raw: rawText })
+      body: JSON.stringify({ raw: rawText, instance_id: propertiesInstanceId })
     });
     const data = await res.json();
     if (res.ok && data.status === 'ok') {
@@ -7766,6 +7901,7 @@ async function confirmRestoreBackup(sourcePath, filename) {
       return;
     }
 
+    backupWatching = true;
     startBackupPolling();
     showToast(t('msg.ripristino_avviato', filename), 'info');
   } catch (e) {
@@ -7901,6 +8037,8 @@ async function loadConfigFilesList() {
         if (defaultFile) {
           sel.value = defaultFile.rel_path;
           onConfigFileSelected(defaultFile.rel_path);
+        } else {
+          onConfigFileSelected('');
         }
       } else {
         sel.value = currentSelectedConfigFile;
@@ -7982,31 +8120,52 @@ function updateConfigFileStats() {
   stats.textContent = t('msg.righe_caratteri_kb', currentSelectedConfigFile, lines, chars.toLocaleString(), kb);
 }
 
+// Si può scrivere e salvare solo il file letto davvero: prima dopo una lettura fallita "Salva" svuotava il file o ci
+// scriveva dentro il messaggio d'errore
+let configFileReady = false;
+let configFileInstanceId;
+let configFileSeq = 0;
+
+function setConfigEditorReady(ready) {
+  configFileReady = ready;
+  const txt = document.getElementById('config-editor-textarea');
+  const btn = document.getElementById('btn-config-editor-save');
+  if (txt) txt.readOnly = !ready;
+  if (btn) btn.disabled = !ready;
+}
+
 async function onConfigFileSelected(relPath) {
   const txt = document.getElementById('config-editor-textarea');
   const loading = document.getElementById('config-editor-loading');
   const msg = document.getElementById('config-editor-status-msg');
   const restoreBtn = document.getElementById('btn-config-editor-restore');
   const backupTag = document.getElementById('config-backup-status-tag');
+  const seq = ++configFileSeq;
 
+  setConfigEditorReady(false);
+  if (txt) txt.value = '';
+  if (msg) msg.style.display = 'none';
+  if (restoreBtn) restoreBtn.style.display = 'none';
+  if (backupTag) backupTag.style.display = 'none';
+  currentSelectedConfigFile = relPath || '';
+  updateConfigFileStats();
   if (!relPath) {
-    if (txt) txt.value = '';
-    currentSelectedConfigFile = '';
-    if (restoreBtn) restoreBtn.style.display = 'none';
-    if (backupTag) backupTag.style.display = 'none';
-    updateConfigFileStats();
+    if (loading) loading.style.display = 'none';
     return;
   }
-
-  currentSelectedConfigFile = relPath;
   if (loading) loading.style.display = 'flex';
-  if (msg) msg.style.display = 'none';
 
+  let error = '';
   try {
+    const instanceId = await fetchActiveInstanceId();
     const res = await fetch(`/api/config-file?path=${encodeURIComponent(relPath)}`);
-    if (res.ok) {
-      const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (seq !== configFileSeq) return;   // scelto un altro file: questa risposta non serve più
+    // Il PC risponde 200 anche quando il file non si legge: conta lo stato
+    if (res.ok && data.status !== 'error') {
       if (txt) txt.value = data.content || '';
+      configFileInstanceId = instanceId;
+      setConfigEditorReady(true);
       const hasBak = !!data.backup_exists;
       if (restoreBtn) restoreBtn.style.display = hasBak ? 'inline-flex' : 'none';
       if (backupTag) {
@@ -8019,16 +8178,17 @@ async function onConfigFileSelected(relPath) {
       }
       updateConfigFileStats();
     } else {
-      if (txt) txt.value = t('msg.errore_durante_lettura_file_dal');
-      if (restoreBtn) restoreBtn.style.display = 'none';
-      if (backupTag) backupTag.style.display = 'none';
+      error = data.message || data.detail || t('msg.errore_durante_lettura_file_dal');
     }
   } catch (e) {
-    if (txt) txt.value = t('msg.errore_rete', e);
-    if (restoreBtn) restoreBtn.style.display = 'none';
-    if (backupTag) backupTag.style.display = 'none';
-  } finally {
-    if (loading) loading.style.display = 'none';
+    if (seq !== configFileSeq) return;
+    error = t('msg.errore_rete', e);
+  }
+  if (loading) loading.style.display = 'none';
+  if (error && msg) {
+    msg.textContent = t('msg.file_non_letto', error);
+    msg.style.color = '#e5566f';
+    msg.style.display = 'block';
   }
 }
 
@@ -8068,10 +8228,11 @@ async function restoreConfigFileBackup() {
     const res = await fetch('/api/config-file/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: currentSelectedConfigFile })
+      body: JSON.stringify({ path: currentSelectedConfigFile, instance_id: configFileInstanceId })
     });
-    if (res.ok) {
-      const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    // 200 con stato "error" se il ripristino non è riuscito: prima il testo spariva e compariva "ripristinato"
+    if (res.ok && data.status !== 'error') {
       if (txt) txt.value = data.content || '';
       updateConfigFileStats();
       if (msg) {
@@ -8081,8 +8242,7 @@ async function restoreConfigFileBackup() {
       }
       showToast(t('msg.backup_ripristinato_successo', currentSelectedConfigFile), 'success');
     } else {
-      const err = await res.json().catch(() => ({}));
-      showToast(t('msg.errore_ripristino', err.message || err.detail || t('msg.operazione_fallita')), 'error');
+      showToast(t('msg.errore_ripristino', data.message || data.detail || t('msg.operazione_fallita')), 'error');
     }
   } catch (e) {
     showToast(t('msg.errore_rete_durante_ripristino', e), 'error');
@@ -8096,6 +8256,8 @@ async function saveCurrentConfigFile() {
     showToast(t('msg.seleziona_prima_file_modificare'), 'warning');
     return;
   }
+  if (!configFileReady) return;
+  const seq = configFileSeq;
 
   const txt = document.getElementById('config-editor-textarea');
   const btn = document.getElementById('btn-config-editor-save');
@@ -8113,11 +8275,14 @@ async function saveCurrentConfigFile() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         path: currentSelectedConfigFile,
-        content: content
+        content: content,
+        instance_id: configFileInstanceId
       })
     });
+    const err = await res.json().catch(() => ({}));
 
-    if (res.ok) {
+    // 200 con stato "error" se la scrittura non è riuscita (file bloccato): prima compariva "salvato con successo"
+    if (res.ok && err.status !== 'error') {
       if (msg) {
         msg.textContent = t('msg.file_salvato_successo_backup_sicurezza', currentSelectedConfigFile);
         msg.style.color = '#9ccc65';
@@ -8128,7 +8293,6 @@ async function saveCurrentConfigFile() {
       updateConfigFileStats();
       showToast(t('msg.file_salvato_successo', currentSelectedConfigFile), 'success');
     } else {
-      const err = await res.json().catch(() => ({}));
       if (msg) {
         msg.textContent = t('msg.errore_salvataggio_2', err.message || err.detail || t('msg.operazione_fallita'));
         msg.style.color = '#e5566f';
@@ -8144,7 +8308,8 @@ async function saveCurrentConfigFile() {
     }
     showToast(t('msg.errore_rete', e), 'error');
   } finally {
-    if (btn) btn.disabled = false;
+    // Intanto è stato scelto un altro file: il pulsante segue la lettura di quello
+    if (btn && seq === configFileSeq) btn.disabled = !configFileReady;
   }
 }
 
@@ -8363,6 +8528,9 @@ let cachedVanillaVersions = [];
 let cachedPaperVersions = [];
 let cachedFabricVersions = [];
 
+// Aggiornamento chiesto a mano: l'esito lo dice manualRefreshVersions. Prima lo stesso avviso compariva fino a tre volte
+let manualVersionsRefresh = false;
+
 function handleVersionsUpdated(data) {
   if (!data) return;
   if (data.forge_versions) cachedForgeVersions = data.forge_versions;
@@ -8389,8 +8557,8 @@ function handleVersionsUpdated(data) {
     autoText.innerHTML = `${th('msg.sincronizzazione_completata_alle')} <b>${timeStr}</b>: ${cachedForgeVersions.length} Forge, ${cachedNeoForgeVersions.length} NeoForge, ${cachedFabricVersions.length} Fabric, ${cachedPaperVersions.length} Paper, ${cachedVanillaVersions.length} Vanilla.`;
   }
 
-  if (data.has_new_versions && Array.isArray(data.new_versions) && data.new_versions.length > 0) {
-    const listNames = data.new_versions.map(v => `${v.loader.toUpperCase()} ${v.version}`).join(', ');
+  if (!manualVersionsRefresh && data.has_new_versions && Array.isArray(data.new_versions) && data.new_versions.length > 0) {
+    const listNames = shortList(data.new_versions.map(v => `${v.loader.toUpperCase()} ${v.version}`), 3);
     if (typeof showToast === 'function') {
       showToast(t('msg.nuove_versioni_rilevate_aggiunte_all', listNames), 'success');
     }
@@ -8400,6 +8568,7 @@ function handleVersionsUpdated(data) {
 async function manualRefreshVersions() {
   const btn = document.getElementById('btn-refresh-versions');
   const spinner = document.getElementById('icon-refresh-spinner');
+  manualVersionsRefresh = true;
   if (btn) btn.disabled = true;
   if (spinner) {
     spinner.style.display = 'inline-block';
@@ -8426,6 +8595,7 @@ async function manualRefreshVersions() {
       showToast(t('msg.errore_durante_verifica_nuove_versioni'), 'error');
     }
   } finally {
+    manualVersionsRefresh = false;
     if (btn) btn.disabled = false;
     if (spinner) {
       spinner.style.animation = 'none';
@@ -8966,11 +9136,25 @@ async function checkExistingForgeInstall() {
 }
 
 function closeForgeInstallerModal() {
-  if (forgeInstallPollTimer) {
-    clearInterval(forgeInstallPollTimer);
-    forgeInstallPollTimer = null;
-  }
+  // Il controllo dell'installazione continua anche a finestra chiusa: prima, chiudendola, il server creato non compariva
+  // nel pannello finché non si ricaricava la pagina
   closeModal('modal-forge-installer');
+}
+
+// Torna al modulo dopo un avvio non riuscito
+function restoreForgeForm() {
+  const formEl = document.getElementById('forge-inst-form');
+  const progEl = document.getElementById('forge-inst-progress-container');
+  const btnStart = document.getElementById('btn-forge-start');
+  const btnCancel = document.getElementById('btn-forge-cancel');
+  if (formEl) formEl.style.display = 'block';
+  if (progEl) progEl.style.display = 'none';
+  if (btnStart) {
+    btnStart.disabled = false;
+    btnStart.style.opacity = '1';
+    selectServerType(currentServerType);
+  }
+  if (btnCancel) btnCancel.style.display = 'inline-block';
 }
 
 function showForgeProgressMode() {
@@ -9064,19 +9248,7 @@ async function startForgeInstallation() {
       } else {
         alert((t('msg.errore_avvio_creazione_server_2') + " ") + errMsg);
       }
-      // Restore form
-      const formEl = document.getElementById('forge-inst-form');
-      const progEl = document.getElementById('forge-inst-progress-container');
-      const btnStart = document.getElementById('btn-forge-start');
-      const btnCancel = document.getElementById('btn-forge-cancel');
-      if (formEl) formEl.style.display = 'block';
-      if (progEl) progEl.style.display = 'none';
-      if (btnStart) {
-        btnStart.disabled = false;
-        btnStart.style.opacity = '1';
-        selectServerType(currentServerType);
-      }
-      if (btnCancel) btnCancel.style.display = 'inline-block';
+      restoreForgeForm();
       return;
     }
 
@@ -9088,6 +9260,9 @@ async function startForgeInstallation() {
     } else {
       alert(t('msg.impossibile_comunicare_server_avviare_l'));
     }
+    // Prima il modulo restava nascosto e "Avvia" spento. Se l'installazione è partita lo stesso, se ne segue lo stato
+    restoreForgeForm();
+    checkExistingForgeInstall();
   }
 }
 
@@ -9130,8 +9305,8 @@ async function openInstalledForgeFolder() {
 
 function startForgeStatusPolling() {
   if (forgeInstallPollTimer) clearInterval(forgeInstallPollTimer);
-  updateForgeStatusOnce();
   forgeInstallPollTimer = setInterval(updateForgeStatusOnce, 1000);
+  updateForgeStatusOnce();
 }
 
 async function updateForgeStatusOnce() {
@@ -9166,8 +9341,14 @@ async function updateForgeStatusOnce() {
     }
 
     if (st.completed) {
+      if (!forgeInstallPollTimer) return;   // fine già gestita da un controllo precedente
       clearInterval(forgeInstallPollTimer);
       forgeInstallPollTimer = null;
+      const instModal = document.getElementById('modal-forge-installer');
+      if (instModal && instModal.style.display === 'none') {
+        if (st.success) showToast(t('msg.creazione_server_completata_successo'), 'success');
+        else showToast((t('msg.installazione_fallita') + " ") + (st.error || t('msg.errore')), 'error', 12000);
+      }
       if (st.success) {
         if (pBar) {
           pBar.style.width = '100%';
@@ -9580,7 +9761,7 @@ function renderInstancesGrid() {
           ${isActive ? `
             <button class="btn btn-sm btn-secondary" disabled style="opacity: 0.7; cursor: default;">${th('msg.istanza_attiva')}</button>
           ` : `
-            <button class="btn btn-sm btn-emerald" onclick="switchInstance('${inst.id}')">Passa a questa</button>
+            <button class="btn btn-sm btn-emerald" onclick="switchInstance('${inst.id}')">${th('msg.passa_a_questa')}</button>
           `}
           <button class="btn btn-sm btn-secondary" onclick="openEditInstanceModal('${inst.id}')" title="${th('ui.modifica_parametri_istanza')}">${th('files.modifica')}</button>
           ${!isActive && inst.id !== 'default' ? `
@@ -9590,6 +9771,65 @@ function renderInstancesGrid() {
       </div>
     `;
   }).join('');
+}
+
+let knownServerDir = '';      // cartella del server attivo nell'ultimo stato ricevuto
+let serverChangeCount = 0;
+
+// ID del server attivo, da leggere PRIMA dei suoi dati: chi salva lo rimanda e il PC rifiuta se nel frattempo il server
+// attivo è un altro (prima le proprietà o i file di un server finivano in quello nuovo)
+async function fetchActiveInstanceId() {
+  try {
+    const res = await fetch('/api/instances');
+    if (res.ok) {
+      const data = await res.json();
+      return (data.active_instance && data.active_instance.id) || undefined;
+    }
+  } catch (e) {}
+  // Elenco mai letto: l'ID iniziale è finto e farebbe rifiutare il salvataggio
+  return (currentInstancesData.instances || []).length ? currentInstancesData.active_instance_id : undefined;
+}
+
+// Dopo un cambio di server: via i dati di quello di prima e ricarica la scheda aperta
+async function reloadAfterServerChange() {
+  serverChangeCount++;
+  currentServerProperties = {};
+  propertiesLoaded = false;
+  propertiesLoadSeq++;
+  availableModUpdates = {};
+  availableModUpdatesCount = 0;
+  syncModUpdateBadges();
+  currentStoreResults = [];
+  currentStoreInstalledList = [];
+  currentFileManagerPath = '';
+  // I filtri dello Store tornano a seguire il server attivo
+  ['store-filter-loader', 'store-filter-version'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) delete sel.dataset.userChanged;
+  });
+  const isActive = id => {
+    const el = document.getElementById(id);
+    return !!el && el.classList.contains('active');
+  };
+  const cfgModal = document.getElementById('modal-config-editor');
+  if (cfgModal && cfgModal.style.display && cfgModal.style.display !== 'none') {
+    onConfigFileSelected('');
+    loadConfigFilesList();
+  } else {
+    currentSelectedConfigFile = '';
+  }
+  await loadInstancesList(true);
+  loadModsList();
+  if (isActive('tab-properties')) loadServerProperties();
+  if (isActive('tab-files') && window.innerWidth > 768) loadDirectoryFiles('');
+  if (isActive('tab-players')) {
+    loadWhitelist();
+    loadBannedPlayers();
+  }
+  if (isActive('tab-store')) {
+    if (currentStoreActiveView === 'installed') loadInstalledStoreView();
+    else executeStoreSearch(0);
+  }
 }
 
 async function switchInstance(instanceId) {
@@ -9611,12 +9851,11 @@ async function switchInstance(instanceId) {
       return;
     }
     showToast(result.message || t('msg.istanza_attivata_successo'), 'success');
-    // Il file manager riparte dalla cartella del nuovo server (prima restava nella sottocartella del server precedente)
-    currentFileManagerPath = '';
-    const filesTab = document.getElementById('tab-files');
-    if (filesTab && filesTab.classList.contains('active')) loadDirectoryFiles('');
-    await loadInstancesList(true);
-    if (typeof fetchStatusHttp === 'function') fetchStatusHttp();
+    // La scheda aperta si ricarica con i dati del nuovo server: prima le Proprietà restavano quelle del server di
+    // prima e "Salva" le scriveva nel nuovo. Se lo stato si accorge del cambio, l'ha già fatto renderFullStatus
+    const before = serverChangeCount;
+    await fetchStatusHttp();
+    if (serverChangeCount === before) await reloadAfterServerChange();
   } catch (err) {
     showToast((t('msg.errore_durante_cambio_istanza') + " ") + err.message, 'error');
   }
@@ -10007,7 +10246,7 @@ function renderFileManagerTable(files) {
               <button class="btn btn-xs btn-secondary btn-fm-action" onclick="unzipArchiveItem('${escapeJsAttr(f.rel_path)}')" title="${th('msg.estrai_archivio_zip_qui')}">${th('files.estrai')}</button>
             ` : ''}
             ${!isDir ? `
-              <a href="/api/files/download?subpath=${encodeURIComponent(f.rel_path)}" class="btn btn-xs btn-secondary btn-fm-action" download title="${th('msg.scarica_file_2')}">${th('ui.scarica')}</a>
+              <button type="button" class="btn btn-xs btn-secondary btn-fm-action" onclick="downloadFileManagerItem('${escapeJsAttr(f.rel_path)}', '${escapeJsAttr(f.name)}')" title="${th('msg.scarica_file_2')}">${th('ui.scarica')}</button>
             ` : ''}
             <button class="btn btn-xs btn-secondary btn-fm-action" onclick="promptRenameItem('${escapeJsAttr(f.rel_path)}', '${escapeJsAttr(f.name)}')" title="${th('ui.rinomina')}">${th('ui.rinomina')}</button>
             <button class="btn btn-xs btn-danger-subtle btn-fm-action btn-fm-delete" onclick="deleteFileManagerItem('${escapeJsAttr(f.rel_path)}', '${escapeJsAttr(f.name)}', ${isDir})" title="${th('msg.elimina')}">${th('msg.elimina')}</button>
@@ -10027,24 +10266,41 @@ function filterFileManagerTable() {
   });
 }
 
+let fileEditorSeq = 0;
+let activeEditingInstanceId;
+
 async function openFileForEditing(subpath, filename) {
-  activeEditingFilePath = subpath;
   const modal = document.getElementById('modal-file-editor');
   if (!modal) return;
+  // Si salva solo il file letto fino in fondo: prima, con un file non leggibile o troppo grande, "Salva" lo svuotava,
+  // e la risposta lenta di un file finiva in quello aperto dopo
+  const seq = ++fileEditorSeq;
+  const textarea = document.getElementById('fm-editor-textarea');
+  const saveBtn = document.getElementById('btn-fm-editor-save');
+  activeEditingFilePath = null;
+  textarea.readOnly = true;
+  if (saveBtn) saveBtn.disabled = true;
   document.getElementById('fm-editor-filename').textContent = t('msg.modifica', filename);
   document.getElementById('fm-editor-filepath').textContent = subpath;
   document.getElementById('fm-editor-status').textContent = t('msg.caricamento_file');
-  document.getElementById('fm-editor-textarea').value = '';
+  textarea.value = '';
   modal.style.display = 'flex';
   syncModalScrollLock();
 
   try {
+    const instanceId = await fetchActiveInstanceId();
     const res = await fetch(`/api/files/read?subpath=${encodeURIComponent(subpath)}`);
     const data = await res.json();
+    if (seq !== fileEditorSeq) return;
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    document.getElementById('fm-editor-textarea').value = data.content || '';
+    textarea.value = data.content || '';
+    textarea.readOnly = false;
+    if (saveBtn) saveBtn.disabled = false;
+    activeEditingFilePath = subpath;
+    activeEditingInstanceId = instanceId;
     document.getElementById('fm-editor-status').textContent = t('msg.caricato_caratteri', data.size_formatted || '', (data.content || '').length);
   } catch (err) {
+    if (seq !== fileEditorSeq) return;
     document.getElementById('fm-editor-status').textContent = t('tpl.errore', err.message);
     showToast((t('msg.impossibile_aprire_file') + " ") + err.message, 'error');
   }
@@ -10060,7 +10316,7 @@ async function saveActiveFileManagerFile() {
     const res = await fetch('/api/files/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subpath: activeEditingFilePath, content: content })
+      body: JSON.stringify({ subpath: activeEditingFilePath, content: content, instance_id: activeEditingInstanceId })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || t('msg.errore_salvataggio_file_2'));
@@ -10156,6 +10412,33 @@ async function unzipArchiveItem(subpath) {
   }
 }
 
+async function downloadFileManagerItem(relPath, filename) {
+  try {
+    const url = `/api/files/download?path=${encodeURIComponent(relPath)}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      let detail = res.statusText || '';
+      try {
+        const errData = await res.json();
+        if (errData && errData.detail) detail = errData.detail;
+      } catch (_) {}
+      throw new Error(t('msg.errore_server_http', res.status, detail));
+    }
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename || (relPath.split('/').pop()) || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    showToast(t('msg.download_completato', a.download), 'success');
+  } catch (err) {
+    showToast(t('msg.errore_durante_download', err.message || err), 'error');
+  }
+}
+
 async function handleFileManagerUpload(event) {
   const fileInput = event.target;
   if (!fileInput.files || fileInput.files.length === 0) return;
@@ -10163,7 +10446,7 @@ async function handleFileManagerUpload(event) {
 
   showToast(t('msg.caricamento_corso_2', file.name), 'info');
   try {
-    const url = `/api/files/upload?subpath=${encodeURIComponent(currentFileManagerPath)}&filename=${encodeURIComponent(file.name)}`;
+    const url = `/api/files/upload?path=${encodeURIComponent(currentFileManagerPath)}&filename=${encodeURIComponent(file.name)}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -10354,9 +10637,9 @@ function renderStoreResults(hits, totalHits) {
         <p class="store-card-desc" title="${desc}">${desc}</p>
         <div class="store-card-tags-row">
           ${isInstalled ? (
-            hasUpdate ? `<span class="badge badge-amber" style="font-size: 0.68rem; padding: 2px 7px; background: rgba(245,158,11,0.22); color: #e3b35a; border: 1px solid rgba(245,158,11,0.4);">${th('msg.aggiornamento_vx_2', escapeHtml(updateVer || ''))}</span>`
+            hasUpdate ? `<span class="badge badge-amber" style="font-size: 0.68rem; padding: 2px 7px; background: rgba(245,158,11,0.22); color: #e3b35a; border: 1px solid rgba(245,158,11,0.4);">${th('msg.aggiornamento_vx_2', escapeHtml(updateVer || ''))}</span>${versionTypeBadge(updInfo.version_type || hit.version_type)}`
                       : `<span class="badge badge-emerald" style="font-size: 0.68rem; padding: 2px 7px;">${th('msg.installata')}</span>`
-          ) : ''}
+          ) : versionTypeBadge(hit.version_type)}
           ${categories}
         </div>
         <div class="store-card-footer">
@@ -10492,7 +10775,8 @@ async function installStoreProject(projectId, projectTitle, projectType, btnId) 
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || t('msg.installazione_fallita_2'));
 
-    showToast(t('msg.installato_successo', projectTitle, data.dest_folder), 'success');
+    const preRelease = data.version_type === 'beta' || data.version_type === 'alpha' ? ` (${data.version_type})` : '';
+    showToast(t('msg.installato_successo', projectTitle + preRelease, data.dest_folder), 'success');
     // Dipendenze obbligatorie mancanti (es. Fabric API): prima il server non partiva senza che nessuno lo dicesse
     const missingDeps = (data.missing_dependencies || []).map(d => d.title || d.slug || d.project_id).filter(Boolean);
     if (missingDeps.length) showToast(t('msg.store_dipendenze_mancanti', missingDeps.join(', ')), 'warning', 12000);
@@ -10631,7 +10915,7 @@ function renderInstalledStoreList(items) {
     const folderBadge = isPlugin ? '<span class="badge badge-sapphire" style="font-size: 0.68rem;">PLUGIN</span>' : '<span class="badge badge-emerald" style="font-size: 0.68rem;">MOD</span>';
     const cardId = `inst-row-${idx}`;
     const upd = itm.update_info || availableModUpdates[itm.filename];
-    const updBadge = upd ? `<span class="badge badge-amber" style="font-size: 0.68rem; padding: 2px 7px; background: rgba(245,158,11,0.22); color: #e3b35a; border: 1px solid rgba(245,158,11,0.4);" title="${th('ui.nuova_versione', escapeHtml(upd.version_number), escapeHtml(upd.new_filename))}">${th('msg.aggiornamento_vx_2', escapeHtml(upd.version_number))}</span>` : '';
+    const updBadge = upd ? `<span class="badge badge-amber" style="font-size: 0.68rem; padding: 2px 7px; background: rgba(245,158,11,0.22); color: #e3b35a; border: 1px solid rgba(245,158,11,0.4);" title="${th('ui.nuova_versione', escapeHtml(upd.version_number), escapeHtml(upd.new_filename))}">${th('msg.aggiornamento_vx_2', escapeHtml(upd.version_number))}</span>${versionTypeBadge(upd.version_type)}` : '';
     const updBtn = upd ? `
       <button class="btn btn-sm btn-amber" onclick="updateStoreProjectFromInstalled('${escapeJsAttr(itm.filename)}', '${escapeJsAttr(itm.project_id || '')}', this)" title="${th('ui.scarica_aggiorna_1_clic_alla', escapeHtml(upd.version_number))}">
         ${th('ui.aggiorna')}
@@ -10734,7 +11018,8 @@ async function updateSingleMod(filename, btnEl) {
   }
 
   const upd = availableModUpdates[filename];
-  const verStr = upd ? ` ${t('msg.alla_versione_vx', upd.version_number)}` : '';
+  const preRelease = upd && (upd.version_type === 'beta' || upd.version_type === 'alpha') ? ` (${upd.version_type})` : '';
+  const verStr = upd ? ` ${t('msg.alla_versione_vx', upd.version_number)}${preRelease}` : '';
   if (!confirm(t('msg.vuoi_aggiornare_mod', filename, verStr))) {
     return;
   }

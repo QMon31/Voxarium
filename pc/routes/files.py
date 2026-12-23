@@ -3,6 +3,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi.responses import FileResponse
 import file_manager
+import instance_manager
 import os
 from fastapi import APIRouter
 
@@ -43,6 +44,10 @@ def api_files_save(req: SaveFileRequest, request: Request):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    # Server cambiato mentre l'editor era aperto: il file finiva nella cartella dell'altro server
+    wanted = getattr(req, "instance_id", None)
+    if wanted and wanted != instance_manager.get_active_instance().get("id"):
+        raise HTTPException(status_code=409, detail="Il server attivo è cambiato: ricarica la pagina prima di salvare.")
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     # server.properties principale del server: stessi controlli della porta delle schede Proprietà e File di
@@ -122,12 +127,13 @@ def api_files_download(path: str = "", subpath: str = "", request: Request = Non
     return FileResponse(target_path, filename=filename)
 
 @router.post("/api/files/upload")
-async def api_files_upload(request: Request, filename: str, path: str = ""):
+async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = ""):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     server_dir = get_server_dir_path()
-    target_dir = file_manager.resolve_safe_path(server_dir, path)
+    target_rel = path or subpath or ""
+    target_dir = file_manager.resolve_safe_path(server_dir, target_rel)
     if not target_dir or not os.path.isdir(target_dir):
         raise HTTPException(status_code=400, detail="Cartella di destinazione non valida.")
     

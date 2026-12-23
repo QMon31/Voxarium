@@ -28,10 +28,15 @@ namespace MinecraftControlCenterInstaller
         // --silent: installazione senza domande (winget, script). Con Voxarium già installato vale come aggiornamento
         // (scelte conservate); su un PC nuovo usa le opzioni predefinite, non chiede l'amministratore e non apre il programma.
         public static bool IsSilentMode = false;
+        // Cartella su cui si lavora: in aggiornamento quella del programma già installato (FindInstalledDir), poi quella scelta
+        public static string TargetDir = "";
+        // Installazione non riuscita: messaggio finale di errore e codice di uscita 1 (--silent)
+        public static bool Failed = false;
 
         [STAThread]
         static int Main(string[] args)
         {
+            string requestedDir = "";
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -39,6 +44,12 @@ namespace MinecraftControlCenterInstaller
                     if (string.Equals(args[i], "--update", StringComparison.OrdinalIgnoreCase))
                     {
                         IsUpdateMode = true;
+                    }
+                    // --dir <cartella>: programma da aggiornare, se non è in una cartella predefinita
+                    if (string.Equals(args[i], "--dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        requestedDir = args[++i];
+                        continue;
                     }
                     if (string.Equals(args[i], "--silent", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(args[i], "/S", StringComparison.OrdinalIgnoreCase))
@@ -56,11 +67,13 @@ namespace MinecraftControlCenterInstaller
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            if (IsUpdateMode || IsSilentMode) TargetDir = InstallerForm.FindInstalledDir(requestedDir);
+
             // Chiude finestra e backend di questo programma (solo i suoi processi) per evitare file bloccati
             InstallerForm.AutoCloseRunningApp();
 
             Application.Run(new InstallerForm());
-            return 0;
+            return Failed ? 1 : 0;
         }
     }
 
@@ -249,7 +262,17 @@ namespace MinecraftControlCenterInstaller
             defaultHostDir = Path.Combine(localApp, @"Programs\Controllo Server Minecraft");
             defaultRemoteDir = Path.Combine(localApp, @"Programs\Controllo Server Minecraft Client");
 
-            I18n.Lang = I18n.Detect(Path.Combine(defaultHostDir, "launcher_config.json"),
+            // Programma già installato in una cartella scelta dall'utente: si riparte da quella. Prima aggiornamenti e
+            // reinstallazioni creavano una seconda copia, vuota, nella cartella predefinita
+            string existing = Program.TargetDir != "" ? Program.TargetDir : RegisteredInstallDir();
+            if (existing != "")
+            {
+                if (IsRemoteInstall(existing)) defaultRemoteDir = existing;
+                else defaultHostDir = existing;
+            }
+
+            I18n.Lang = I18n.Detect(Path.Combine(existing != "" ? existing : defaultHostDir, "launcher_config.json"),
+                                    Path.Combine(defaultHostDir, "launcher_config.json"),
                                     Path.Combine(defaultRemoteDir, "launcher_config.json"));
             InitComponents();
             I18n.Attach(this);
@@ -286,16 +309,11 @@ namespace MinecraftControlCenterInstaller
                 this.Shown += new EventHandler(delegate(object s, EventArgs e) {
                     string cfgHost = Path.Combine(defaultHostDir, "launcher_config.json");
                     string cfgRemote = Path.Combine(defaultRemoteDir, "launcher_config.json");
-                    if (File.Exists(cfgHost))
-                    {
-                        rbModeHost.Checked = true;
-                        txtDestPath.Text = defaultHostDir;
-                    }
-                    else if (File.Exists(cfgRemote))
-                    {
-                        rbModeRemote.Checked = true;
-                        txtDestPath.Text = defaultRemoteDir;
-                    }
+                    bool remote = Program.TargetDir != "" ? IsRemoteInstall(Program.TargetDir)
+                                                          : !File.Exists(cfgHost) && File.Exists(cfgRemote);
+                    rbModeHost.Checked = !remote;
+                    rbModeRemote.Checked = remote;
+                    txtDestPath.Text = remote ? defaultRemoteDir : defaultHostDir;
                     ShowStep(4);
                 });
             }
@@ -998,7 +1016,8 @@ namespace MinecraftControlCenterInstaller
                     fbd.SelectedPath = txtDestPath.Text;
                     if (fbd.ShowDialog() == DialogResult.OK)
                     {
-                        txtDestPath.Text = fbd.SelectedPath;
+                        try { txtDestPath.Text = ResolveDestDir(fbd.SelectedPath); }
+                        catch { txtDestPath.Text = fbd.SelectedPath; }
                     }
                 }
             };
@@ -1210,6 +1229,17 @@ namespace MinecraftControlCenterInstaller
                         : string.Format("Modalità attiva: Controllo Remoto (Connesso a {0})", txtRemoteUrl.Text.Trim());
                 }
 
+                if (Program.Failed)
+                {
+                    // Prima, anche dopo un errore, compariva "Installazione Completata con Successo!"
+                    lblFinishedTitle.Text = "Installazione non completata";
+                    lblFinishedTitle.ForeColor = Color.FromArgb(185, 28, 28);
+                    lblFinishedDesc.Text = "L'installazione si è fermata per un errore. Risolvi il problema indicato e ripetila: server, PIN e impostazioni non sono stati toccati.";
+                    lblFinishedRole.Visible = false;
+                    // Aggiornamento non riuscito: si riapre il programma di prima, altrimenti il pannello resterebbe spento
+                    if (!IsInstallDir(txtDestPath.Text.Trim())) chkLaunchNow.Checked = chkLaunchNow.Visible = false;
+                }
+
                 if (Program.IsUpdateMode || Program.IsSilentMode)
                 {
                     // Senza domande su un PC nuovo il programma non si apre da solo; se era già installato (aggiornamento con
@@ -1253,11 +1283,13 @@ namespace MinecraftControlCenterInstaller
             else if (currentStep == 2)
             {
                 string targetDir = txtDestPath.Text.Trim();
+                try { targetDir = targetDir == "" ? "" : ResolveDestDir(targetDir); } catch { targetDir = ""; }
                 if (string.IsNullOrEmpty(targetDir))
                 {
                     I18n.ShowMessage("Specificare una cartella di destinazione valida.", "Attenzione", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
+                txtDestPath.Text = targetDir;
                 ShowStep(3);
             }
             else if (currentStep == 3)
@@ -1298,14 +1330,140 @@ namespace MinecraftControlCenterInstaller
             };
         }
 
-        static bool IsInside(string path, string[] dirs)
+        static bool IsDefaultDir(string dir)
         {
-            if (string.IsNullOrEmpty(path)) return false;
-            foreach (string d in dirs)
+            foreach (string d in InstallDirs())
             {
-                if (path.StartsWith(d, StringComparison.OrdinalIgnoreCase)) return true;
+                if (d.Equals(dir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return true;
             }
             return false;
+        }
+
+        /// <summary>True se nella cartella c'è già questo programma installato (mai una cartella di sviluppo, con .git).</summary>
+        static bool IsInstallDir(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Path.IsPathRooted(dir) || Directory.Exists(Path.Combine(dir, ".git"))) return false;
+                return File.Exists(Path.Combine(dir, "Controllo Server Minecraft.exe")) ||
+                       (File.Exists(Path.Combine(dir, "launcher_config.json")) && File.Exists(Path.Combine(dir, "Disinstalla.bat")));
+            }
+            catch { return false; }
+        }
+
+        static bool IsRemoteInstall(string dir)
+        {
+            try { return ReadConfigString(File.ReadAllText(Path.Combine(dir, "launcher_config.json")), "mode") == "remote"; }
+            catch { return false; }
+        }
+
+        /// <summary>Cartella dell'ultima installazione fatta in una cartella scelta dall'utente, "" se è una predefinita.</summary>
+        static string RegisteredInstallDir()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\ControlloServerMinecraft", false))
+                {
+                    string dir = key != null ? key.GetValue("InstallLocation") as string : null;
+                    if (IsInstallDir(dir) && !IsDefaultDir(dir)) return dir.TrimEnd('\\');
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>Cartella del pannello acceso adesso (python\python.exe di un'installazione), "" se è spento.</summary>
+        static string RunningInstallDir()
+        {
+            foreach (Process p in Process.GetProcessesByName("python"))
+            {
+                try
+                {
+                    string python = Path.GetDirectoryName(p.MainModule.FileName);
+                    string dir = Path.GetDirectoryName(python);
+                    if (Path.GetFileName(python).Equals("python", StringComparison.OrdinalIgnoreCase) && IsInstallDir(dir) &&
+                        File.Exists(Path.Combine(dir, "launcher_config.json"))) return dir;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            return "";
+        }
+
+        /// <summary>
+        /// Programma da aggiornare: la cartella chiesta con --dir; altrimenti (le versioni fino alla 4.24.1 non la indicano)
+        /// quella del pannello acceso, quella scelta dall'utente all'installazione, infine le predefinite. "" se non c'è.
+        /// </summary>
+        public static string FindInstalledDir(string requested)
+        {
+            string dir = (requested ?? "").Trim().TrimEnd('\\');
+            if (IsInstallDir(dir)) return dir;
+            dir = RunningInstallDir();
+            if (dir != "") return dir;
+            dir = RegisteredInstallDir();
+            if (dir != "") return dir;
+            foreach (string d in InstallDirs())
+            {
+                if (File.Exists(d + "launcher_config.json")) return d.TrimEnd('\\');
+            }
+            return "";
+        }
+
+        static bool IsEmptyDir(string dir)
+        {
+            try { return Directory.GetFileSystemEntries(dir).Length == 0; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Cartella in cui installare davvero: quella scelta se è nuova, vuota o contiene già Voxarium; in una cartella con
+        /// altri file (o nella radice di un disco) una sottocartella "Voxarium". Prima i file del programma finivano in
+        /// mezzo a quelli dell'utente, e la pulizia delle versioni vecchie ne cancellava alcuni (bin\, README.md...).
+        /// </summary>
+        static string ResolveDestDir(string chosen)
+        {
+            string dir = Path.GetFullPath(chosen.Trim().Trim('"'));
+            bool root = dir.Length <= Path.GetPathRoot(dir).Length;
+            if (!root)
+            {
+                dir = dir.TrimEnd('\\');
+                if (IsDefaultDir(dir) || IsInstallDir(dir) || !Directory.Exists(dir) || IsEmptyDir(dir)) return dir;
+            }
+            string sub = Path.Combine(dir, "Voxarium");
+            for (int i = 2; Directory.Exists(sub) && !IsInstallDir(sub) && !IsEmptyDir(sub); i++)
+            {
+                sub = Path.Combine(dir, "Voxarium " + i);
+            }
+            return sub;
+        }
+
+        /// <summary>
+        /// True se exe è un programma di Voxarium in una di queste cartelle: la finestra, il Python incluso, i vecchi tunnel.
+        /// Non basta che sia lì dentro: in una cartella scelta dall'utente può esserci anche il server con il suo Java.
+        /// </summary>
+        static bool IsProgramExe(string exe, string[] dirs)
+        {
+            if (string.IsNullOrEmpty(exe)) return false;
+            foreach (string d in dirs)
+            {
+                if (!exe.StartsWith(d, StringComparison.OrdinalIgnoreCase)) continue;
+                string rel = exe.Substring(d.Length).ToLowerInvariant();
+                if (rel.StartsWith("python\\") || rel == "controllo server minecraft.exe" || rel == "bin\\cloudflared.exe" ||
+                    rel == "bin\\ngrok.exe" || rel == "bin\\playit.exe") return true;
+            }
+            return false;
+        }
+
+        /// <summary>Cartelle dei processi da chiudere: in aggiornamento solo il programma che si aggiorna, altrimenti tutte.</summary>
+        static string[] DirsToClose()
+        {
+            List<string> dirs = new List<string>();
+            if (Program.TargetDir != "") dirs.Add(Program.TargetDir.TrimEnd('\\') + "\\");
+            if (Program.IsUpdateMode && dirs.Count > 0) return dirs.ToArray();
+            dirs.AddRange(InstallDirs());
+            string registered = RegisteredInstallDir();
+            if (registered != "") dirs.Add(registered + "\\");
+            return dirs.ToArray();
         }
 
         /// <summary>
@@ -1325,7 +1483,7 @@ namespace MinecraftControlCenterInstaller
             try
             {
                 int currentPid = Process.GetCurrentProcess().Id;
-                string[] dirs = InstallDirs();
+                string[] dirs = DirsToClose();
 
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
                     "SELECT ProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process"))
@@ -1343,7 +1501,11 @@ namespace MinecraftControlCenterInstaller
 
                             bool ourWindow = name.Equals("Controllo Server Minecraft.exe", StringComparison.OrdinalIgnoreCase) ||
                                              name.Equals("Controllo Server Minecraft Client.exe", StringComparison.OrdinalIgnoreCase);
-                            bool fromInstallDir = IsInside(exe, dirs);
+                            bool fromInstallDir = IsProgramExe(exe, dirs);
+                            // In aggiornamento la finestra di un'altra installazione (es. il Remoto sullo stesso PC) resta
+                            // aperta; si chiude solo se ha lo stesso ruolo, perché impedirebbe a quella nuova di aprirsi
+                            if (ourWindow && Program.IsUpdateMode && Program.TargetDir != "" && exe != "" && !fromInstallDir &&
+                                IsRemoteInstall(Path.GetDirectoryName(exe)) != IsRemoteInstall(Program.TargetDir)) continue;
                             bool runsInstalledApp = false;
                             foreach (string d in dirs)
                             {
@@ -1374,6 +1536,8 @@ namespace MinecraftControlCenterInstaller
             bool isRemote = rbModeRemote.Checked;
             string remoteUrlVal = txtRemoteUrl.Text.Trim();
 
+            Program.TargetDir = destDir;
+
             // Assicura nuovamente che qualsiasi processo sia terminato prima della sovrascrittura file
             AutoCloseRunningApp();
 
@@ -1385,91 +1549,20 @@ namespace MinecraftControlCenterInstaller
 
             bw.DoWork += (s, e) => {
                 bw.ReportProgress(10, "Creazione cartella di destinazione...");
-                if (!Directory.Exists(destDir))
-                {
-                    Directory.CreateDirectory(destDir);
-                }
+                // Deciso prima di copiare i file: la pulizia vale solo se qui c'era già il programma
+                bool previousInstall = Directory.Exists(destDir) && (IsDefaultDir(destDir) || IsInstallDir(destDir));
+                Directory.CreateDirectory(destDir);
+                List<string[]> replaced = new List<string[]>();
 
-                Assembly asm = Assembly.GetExecutingAssembly();
-                string resourceName = "package.zip";
-
-                using (Stream stream = asm.GetManifestResourceStream(resourceName))
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("package.zip"))
                 {
-                    if (stream != null)
+                    if (stream == null) throw new InvalidDataException("package.zip");
+                    using (ZipArchive archive = new ZipArchive(stream, ZipArchiveMode.Read))
                     {
-                        using (ZipArchive archive = new ZipArchive(stream, ZipArchiveMode.Read))
-                        {
-                            int total = archive.Entries.Count;
-                            int count = 0;
-
-                            foreach (ZipArchiveEntry entry in archive.Entries)
-                            {
-                                if (string.IsNullOrEmpty(entry.Name) && (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")))
-                                {
-                                    continue;
-                                }
-
-                                // In Remote Mode, we need Controllo Server Minecraft.exe, WebView2 DLLs, icons and the license texts
-                                if (isRemote)
-                                {
-                                    if (!entry.FullName.StartsWith("licenses/", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("Controllo Server Minecraft.exe", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("Microsoft.Web.WebView2.Core.dll", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("Microsoft.Web.WebView2.WinForms.dll", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("WebView2Loader.dll", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("minecraft.ico", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("voxarium.ico", StringComparison.OrdinalIgnoreCase) &&
-                                        !entry.Name.Equals("minecraft_block.png", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        continue;
-                                    }
-                                }
-
-                                string fullPath = Path.Combine(destDir, entry.FullName.Replace("/", "\\"));
-                                string parent = Path.GetDirectoryName(fullPath);
-                                if (!Directory.Exists(parent))
-                                {
-                                    Directory.CreateDirectory(parent);
-                                }
-
-                                if (entry.Name.Equals("config.json", StringComparison.OrdinalIgnoreCase) && File.Exists(fullPath))
-                                {
-                                    // Preserve existing server configuration
-                                }
-                                else
-                                {
-                                    try
-                                    {
-                                        if (File.Exists(fullPath))
-                                        {
-                                            try { File.SetAttributes(fullPath, FileAttributes.Normal); } catch { }
-                                        }
-                                        entry.ExtractToFile(fullPath, true);
-                                    }
-                                    catch (Exception)
-                                    {
-                                        // If file is locked because it is in use, rename old file and extract new one
-                                        try
-                                        {
-                                            string oldTemp = fullPath + ".old_" + Environment.TickCount;
-                                            if (File.Exists(oldTemp)) File.Delete(oldTemp);
-                                            File.Move(fullPath, oldTemp);
-                                            entry.ExtractToFile(fullPath, true);
-                                        }
-                                        catch { lock (notUpdated) notUpdated.Add(entry.FullName); }
-                                    }
-                                }
-
-                                count++;
-                                int pct = 15 + (int)((float)count / Math.Max(1, total) * 55);
-                                bw.ReportProgress(pct, string.Format("Estratto: {0}", entry.Name));
-                            }
-                        }
+                        InstallFiles(archive, destDir, isRemote, notUpdated, replaced, (pct, text) => bw.ReportProgress(pct, text));
                     }
                 }
-
-                // Le versioni precedenti lasciavano file non più usati (vecchi tunnel, script, log)
-                RemoveObsoleteFiles(destDir);
+                if (notUpdated.Count > 0) return;   // rimessi i file di prima: il messaggio lo dà RunWorkerCompleted
 
                 // Write launcher_config.json
                 bw.ReportProgress(75, "Configurazione parametri di avvio...");
@@ -1495,12 +1588,33 @@ namespace MinecraftControlCenterInstaller
                 string pushTopic = sameHost ? ReadConfigString(oldCfg, "push_topic") : "";
                 string hostId = sameHost ? ReadConfigString(oldCfg, "host_id") : "";
                 string certFp = sameHost ? ReadConfigString(oldCfg, "cert_fingerprint") : "";
+                string homeGateway = sameHost ? ReadConfigString(oldCfg, "home_gateway") : "";
+                string proofKey = sameHost ? ReadConfigString(oldCfg, "proof_key") : "";
                 if (!Regex.IsMatch(pushTopic, "^[A-Za-z0-9_-]{1,64}$") || !Regex.IsMatch(hostId, "^[0-9a-f]{16}$")) { pushTopic = ""; hostId = ""; }
                 if (!Regex.IsMatch(certFp, "^[0-9a-f]{64}$")) certFp = "";
+                if (!Regex.IsMatch(homeGateway, "^[0-9a-f]{2}(-[0-9a-f]{2}){5}$")) homeGateway = "";
+                if (!Regex.IsMatch(proofKey, "^[0-9a-f]{64}$")) proofKey = "";
 
-                string cfgJson = string.Format("{{\r\n  \"mode\": \"{0}\",\r\n  \"remote_url\": \"{1}\",\r\n  \"push_topic\": \"{2}\",\r\n  \"host_id\": \"{3}\",\r\n  \"cert_fingerprint\": \"{4}\",\r\n  \"language\": \"{5}\"\r\n}}\r\n",
-                    modeStr, finalRemoteUrl.Replace("\\", "/"), pushTopic, hostId, certFp, I18n.Lang);
-                File.WriteAllText(launcherCfgPath, cfgJson);
+                string cfgJson = string.Format("{{\r\n  \"mode\": \"{0}\",\r\n  \"remote_url\": \"{1}\",\r\n  \"push_topic\": \"{2}\",\r\n  \"host_id\": \"{3}\",\r\n  \"cert_fingerprint\": \"{4}\",\r\n  \"home_gateway\": \"{5}\",\r\n  \"proof_key\": \"{6}\",\r\n  \"language\": \"{7}\"\r\n}}\r\n",
+                    modeStr, finalRemoteUrl.Replace("\\", "/"), pushTopic, hostId, certFp, homeGateway, proofKey, I18n.Lang);
+                try
+                {
+                    // Prima un file a parte, poi lo scambio: a disco pieno il file di prima resta intero (vuoto, un PC Remoto
+                    // ripartiva come PC Host)
+                    File.WriteAllText(launcherCfgPath + ".tmp", cfgJson);
+                    if (File.Exists(launcherCfgPath)) File.Replace(launcherCfgPath + ".tmp", launcherCfgPath, null);
+                    else File.Move(launcherCfgPath + ".tmp", launcherCfgPath);
+                }
+                catch
+                {
+                    RollBack(replaced, destDir);
+                    DeleteWorkDirs(destDir);
+                    throw;
+                }
+                DeleteWorkDirs(destDir);
+
+                // Le versioni precedenti lasciavano file non più usati (vecchi tunnel, script, log)
+                if (previousInstall) RemoveObsoleteFiles(destDir);
 
                 // Accesso dal telefono: regole firewall per le porte 8080 (rete di casa) e 8443 (da internet),
                 // create dall'installer stesso come amministratore (FirewallRules). Solo modalità Host.
@@ -1627,6 +1741,9 @@ namespace MinecraftControlCenterInstaller
                         : "") +
                     ":onlycfg\r\n" +
                     "del /f /q \"{0}\\config.json\" \"{0}\\instances.json\" \"{0}\\launcher_config.json\" 2>nul\r\n" +
+                    // Anche le copie di riserva e il certificato: reinstallando, PIN e server tornavano da config.json.bak
+                    "del /f /q \"{0}\\config.json.*\" \"{0}\\instances.json.*\" \"{0}\\certs\\remote.*\" 2>nul\r\n" +
+                    "rmdir \"{0}\\certs\" 2>nul\r\n" +
                     "echo " + I18n.T("Impostazioni eliminate. Puoi eliminare manualmente la cartella:") + "\r\n" +
                     "echo \"{0}\"\r\n" +
                     "goto end\r\n" +
@@ -1686,9 +1803,10 @@ namespace MinecraftControlCenterInstaller
             };
 
             bw.RunWorkerCompleted += (s, e) => {
+                Program.Failed = e.Error != null || notUpdated.Count > 0;
                 if (e.Error != null)
                 {
-                    I18n.ShowMessage("Nota durante l'installazione: " + e.Error.Message, "Installazione", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    I18n.ShowMessage("Installazione non riuscita: " + e.Error.Message, "Installazione", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 if (notUpdated.Count > 0)
                 {
@@ -1701,6 +1819,129 @@ namespace MinecraftControlCenterInstaller
             };
 
             bw.RunWorkerAsync();
+        }
+
+        /// <summary>File del pacchetto che servono a un PC Remoto: programma, WebView2, icone e testi delle licenze.</summary>
+        static bool NeededOnRemote(ZipArchiveEntry entry)
+        {
+            if (entry.FullName.StartsWith("licenses/", StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (string name in new string[] { "Controllo Server Minecraft.exe", "Microsoft.Web.WebView2.Core.dll",
+                     "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "minecraft.ico", "voxarium.ico", "minecraft_block.png" })
+            {
+                if (entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        const string NewDirName = "~vox_new", OldDirName = "~vox_old";
+
+        /// <summary>
+        /// Copia i file del pacchetto in destDir: prima tutti in una cartella di lavoro (disco pieno o permessi mancanti si
+        /// scoprono senza aver toccato niente), poi uno per uno al posto dei vecchi, messi da parte. Se uno non si può
+        /// sostituire finisce in notUpdated e si rimettono tutti quelli di prima: prima si sovrascriveva sul posto e un
+        /// errore lasciava un programma a metà. replaced: { file, copia del vecchio o null }, per RollBack.
+        /// </summary>
+        static void InstallFiles(ZipArchive archive, string destDir, bool isRemote, List<string> notUpdated,
+                                 List<string[]> replaced, Action<int, string> report)
+        {
+            DeleteWorkDirs(destDir);
+            string newDir = Path.Combine(destDir, NewDirName);
+            string backupDir = Path.Combine(destDir, OldDirName);
+            // Copia di un aggiornamento precedente ancora in uso: se ne usa un'altra
+            for (int i = 2; Directory.Exists(backupDir); i++) backupDir = Path.Combine(destDir, OldDirName + i);
+
+            List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>();
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                if (string.IsNullOrEmpty(entry.Name)) continue;   // cartella
+                if (isRemote && !NeededOnRemote(entry)) continue;
+                // Configurazione esistente: mai sostituita
+                if (entry.Name.Equals("config.json", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(Path.Combine(destDir, entry.FullName.Replace("/", "\\")))) continue;
+                entries.Add(entry);
+            }
+
+            try
+            {
+                int count = 0;
+                foreach (ZipArchiveEntry entry in entries)
+                {
+                    string staged = Path.Combine(newDir, entry.FullName.Replace("/", "\\"));
+                    Directory.CreateDirectory(Path.GetDirectoryName(staged));
+                    entry.ExtractToFile(staged, true);
+                    count++;
+                    report(15 + (int)((float)count / entries.Count * 45), string.Format("Estratto: {0}", entry.Name));
+                }
+
+                foreach (ZipArchiveEntry entry in entries)
+                {
+                    string rel = entry.FullName.Replace("/", "\\");
+                    string fullPath = Path.Combine(destDir, rel);
+                    string oldTemp = fullPath.Replace(destDir, backupDir);
+                    bool moved = false;
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
+                        if (File.Exists(fullPath))
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(oldTemp));
+                            File.SetAttributes(fullPath, FileAttributes.Normal);
+                            File.Move(fullPath, oldTemp);   // riesce anche con un programma in uso, sovrascriverlo no
+                            moved = true;
+                        }
+                        File.Move(Path.Combine(newDir, rel), fullPath);
+                        replaced.Add(new string[] { fullPath, moved ? oldTemp : null });
+                    }
+                    catch (Exception)
+                    {
+                        if (moved) replaced.Add(new string[] { fullPath, oldTemp });
+                        notUpdated.Add(entry.FullName);
+                    }
+                    count++;
+                }
+                report(70, "Configurazione parametri di avvio...");
+            }
+            catch
+            {
+                RollBack(replaced, destDir);
+                DeleteWorkDirs(destDir);
+                throw;
+            }
+            if (notUpdated.Count > 0)
+            {
+                RollBack(replaced, destDir);
+                DeleteWorkDirs(destDir);
+            }
+        }
+
+        /// <summary>Toglie i file nuovi e rimette quelli di prima; le cartelle create e rimaste vuote si tolgono.</summary>
+        static void RollBack(List<string[]> replaced, string destDir)
+        {
+            for (int i = replaced.Count - 1; i >= 0; i--)
+            {
+                string file = replaced[i][0], old = replaced[i][1];
+                try
+                {
+                    if (File.Exists(file)) File.Delete(file);
+                    if (old != null) File.Move(old, file);
+                    for (string dir = Path.GetDirectoryName(file); dir.Length > destDir.Length && IsEmptyDir(dir); dir = Path.GetDirectoryName(dir))
+                        Directory.Delete(dir);
+                }
+                catch { }
+            }
+            replaced.Clear();
+        }
+
+        /// <summary>Cartelle di lavoro dell'installazione. Un file vecchio ancora in uso resta fino alla prossima volta.</summary>
+        static void DeleteWorkDirs(string destDir)
+        {
+            foreach (string pattern in new string[] { NewDirName, OldDirName + "*" })
+            {
+                foreach (string dir in Directory.GetDirectories(destDir, pattern))
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            }
         }
 
         // Nome visibile fino alla v4.10.0: cartelle, .exe e chiavi di registro lo mantengono per l'aggiornamento automatico
@@ -1723,7 +1964,11 @@ namespace MinecraftControlCenterInstaller
         {
             // Mai in una cartella di sviluppo (stessi nomi dei file di progetto)
             if (Directory.Exists(Path.Combine(destDir, ".git"))) return;
-            foreach (string name in ObsoleteFiles)
+            // In una cartella scelta dall'utente nomi come README.md, app.js o requirements.txt possono essere suoi file:
+            // questi si tolgono solo dalle cartelle proprie del programma
+            string[] obsolete = Path.GetFileName(destDir.TrimEnd('\\')).StartsWith(LegacyName, StringComparison.OrdinalIgnoreCase)
+                ? ObsoleteFiles : new string[0];
+            foreach (string name in obsolete)
             {
                 try
                 {
@@ -1736,13 +1981,13 @@ namespace MinecraftControlCenterInstaller
                 }
                 catch { }
             }
-            // bin\ conteneva solo cloudflared.exe, ngrok.exe e playit.exe
-            try
+            // In bin\ c'erano solo questi tre programmi: la cartella si toglie se resta vuota
+            string bin = Path.Combine(destDir, "bin");
+            foreach (string name in new string[] { "cloudflared.exe", "ngrok.exe", "playit.exe" })
             {
-                string bin = Path.Combine(destDir, "bin");
-                if (Directory.Exists(bin)) Directory.Delete(bin, true);
+                try { File.Delete(Path.Combine(bin, name)); } catch { }
             }
-            catch { }
+            try { if (IsEmptyDir(bin)) Directory.Delete(bin); } catch { }
             // Il pannello è installato compilato (.pyc): via i .py delle versioni precedenti, che Python
             // userebbe al posto dei .pyc nuovi, e le loro copie compilate in __pycache__
             foreach (string dir in new string[] { destDir, Path.Combine(destDir, "routes") })
@@ -1760,15 +2005,22 @@ namespace MinecraftControlCenterInstaller
                 }
                 catch { }
             }
-            // Copie ".old_<n>" create quando un file era bloccato durante un aggiornamento precedente
-            try
+            // Copie ".old_<n>" create dagli installer precedenti quando un file era bloccato: solo dove ci sono file del
+            // programma, non in tutte le sottocartelle (lì può esserci un server Minecraft)
+            foreach (string sub in new string[] { "", "routes", "static", "licenses", "python" })
             {
-                foreach (string f in Directory.GetFiles(destDir, "*.old_*", SearchOption.AllDirectories))
+                try
                 {
-                    try { File.Delete(f); } catch { }
+                    string dir = Path.Combine(destDir, sub);
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string f in Directory.GetFiles(dir, "*.old_*", sub == "" ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories))
+                    {
+                        if (!Regex.IsMatch(f, @"\.old_-?\d+$")) continue;
+                        try { File.Delete(f); } catch { }
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
 
         // Collegamenti di avvio delle versioni precedenti (prima e dopo il nome Voxarium): l'avvio automatico

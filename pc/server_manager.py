@@ -27,7 +27,8 @@ from eco_wake import BLOCKED_TEXT as ECO_BLOCKED_TEXT, STARTING_TEXT as ECO_STAR
 from platform_utils import (IS_WINDOWS, LAUNCH_SCRIPT, LAUNCH_SCRIPT_CANDIDATES, split_java_line, script_fallback_command,
                             is_java_line, java_token_end, refresh_path_from_system, script_variable,
                             expand_script_variables,
-                            read_json_with_backup, read_script_text, write_json_atomic, write_text_atomic)
+                            read_json_with_backup, read_script_text, write_json_atomic, write_text_atomic,
+                            encode_like, read_text_keep_encoding, write_bytes_atomic)
 
 # Processi figli (java, jcmd, run.bat) senza finestra: il pannello gira senza console, quindi ogni processo
 # avviato senza questo flag aprirebbe una propria finestra cmd
@@ -158,6 +159,8 @@ RESTART_ALREADY_MSG = "Riavvio già in corso."
 STOP_NOT_SENT_MSG = ("Arresto annullato: il comando stop non è arrivato a Minecraft ({0}). Il server resta acceso: "
                      "chiudilo dalla sua finestra oppure usa l'arresto forzato.")
 
+RCON_NO_REPLY_MSG = "Comando inviato, ma Minecraft non ha ancora risposto: non ripeterlo, potrebbe eseguirlo due volte."
+
 # Avvisi in chat prima del riavvio programmato: segno in warning_sent_flags -> secondi mancanti
 RESTART_WARNING_SECONDS = {"w15m": 900, "w10m": 600, "w5m": 300, "w2m": 120, "w1m": 60, "w30s": 30}
 
@@ -186,6 +189,8 @@ class ServerManager:
     # Minecraft che si spegne da solo ("Stopping the server", anche "[Rcon: Stopping the server]" o "[Nome: ...]" per
     # un /stop) e i segni di un crash: per un server riagganciato distinguono uno stop voluto da un crash
     _RE_MC_STOPPING = re.compile(_INFO + r'\[?(?:[A-Za-z0-9_ ]+: )?Stopping (?:the )?server')
+    # Solo il comando stop ("Stopping the server"): dopo un crash Minecraft scrive soltanto "Stopping server"
+    _RE_MC_STOP_ASKED = re.compile(_INFO + r'\[?(?:[A-Za-z0-9_ ]+: )?Stopping the server')
     _MC_CRASH_MARKS = ("Crash report saved to", "This crash report has been saved to", "ServerHangWatchdog detected",
                        "Considering it to be crashed")
     _RE_CHAT_MSG = re.compile(_INFO + r'(?:\[Not Secure\] )?<' + _NAME + r'>\s+(.*)')
@@ -238,6 +243,8 @@ class ServerManager:
             self.config["server_dir"] = ""
             self.config["server_run_bat"] = ""
             changed = True
+        if self._migrate_pvp():
+            changed = True
         if changed:
             self.save_config()
         
@@ -248,6 +255,10 @@ class ServerManager:
         self.start_time: Optional[float] = None
         self.intentional_stop: bool = False
         self._mc_stop_seen = self._mc_crash_seen = False   # dal registro di Minecraft (vedi _RE_MC_STOPPING)
+        self._mc_stop_asked = False
+        # Cambia a ogni avvio e a ogni arresto forzato: un arresto ancora in corso capisce che il server che stava
+        # spegnendo non c'è più e non tocca quello nuovo (_graceful_stop_worker)
+        self._run_id = 0
         self.scheduled_restart_in_progress: bool = False
         
         # Console output buffer (keep last 1500 lines)
@@ -308,6 +319,9 @@ class ServerManager:
         self.lock = threading.RLock()
         self._gamerule_lock = threading.Lock()   # una lettura delle regole alla volta (le risposte vanno in console)
         self._last_ram_alert_time = 0.0
+        self._ram_high_since: Optional[float] = None   # vedi _ram_really_full
+        self._ram_high_gc_seen = False
+        self._ram_last_used = 0.0
         self._last_disk_alert_time = 0.0
         
         # Eco Mode (Auto-shutdown when empty for X minutes)
@@ -404,13 +418,19 @@ class ServerManager:
                 pass
         return port, password
 
+    # Comando arrivato a Minecraft ma risposta non ancora ricevuta (server in lag, save-all lungo)
+    RCON_NO_REPLY = "\0nessuna risposta"
+    RCON_REPLY_TIMEOUT = 5.0
+
     def _send_rcon_command(self, cmd: str) -> Optional[str]:
-        """Executes a command via Minecraft RCON protocol (works attached or detached)."""
+        """Executes a command via Minecraft RCON protocol (works attached or detached).
+        None = comando non mandato (RCON spento o password rifiutata), RCON_NO_REPLY = mandato ma senza risposta."""
         port, password = self._get_rcon_credentials()
         if not password:
             return None
         import struct
         s = None
+        sent = False
         try:
             def _recv_packet(sock: socket.socket) -> bytes:
                 buf = bytearray()
@@ -453,6 +473,8 @@ class ServerManager:
             cmd_bytes = cmd.encode("utf-8")
             pkt = struct.pack("<iii", len(cmd_bytes) + 10, req_id + 1, 2) + cmd_bytes + b"\x00\x00"
             s.sendall(pkt)
+            sent = True
+            s.settimeout(self.RCON_REPLY_TIMEOUT)
 
             resp = _recv_packet(s)
             out = ""
@@ -464,7 +486,8 @@ class ServerManager:
             if s:
                 try: s.close()
                 except Exception: pass
-            return None
+            # Prima anche una risposta lenta diventava "Comando non inviato", e ripetendolo si eseguiva due volte
+            return self.RCON_NO_REPLY if sent else None
 
     def _start_log_tailing(self):
         """Tails server_dir/logs/latest.log to feed console/CLI when attached to a pre-existing server process."""
@@ -563,7 +586,7 @@ class ServerManager:
 
                 # Server riagganciato: il codice di uscita non si può leggere. "Stopping the server" nel registro senza un
                 # rapporto di crash è uno stop voluto (/stop nel gioco o in console): prima era preso per un crash
-                if self._mc_stop_seen and not self._mc_crash_seen:
+                if self._mc_stop_asked or (self._mc_stop_seen and not self._mc_crash_seen):
                     self.state = "STOPPED"
                     self.intentional_stop = True
                     self.add_log("[Pannello] Server arrestato con il comando stop di Minecraft.")
@@ -572,7 +595,10 @@ class ServerManager:
 
     def _attach_running_process(self, proc: psutil.Process):
         with self.lock:
-            self._mc_stop_seen = self._mc_crash_seen = False
+            self._mc_stop_seen = self._mc_crash_seen = self._mc_stop_asked = False
+            if self.psutil_proc is not None and self.psutil_proc.pid != proc.pid:
+                self._run_id += 1   # un altro processo: un arresto in corso riguardava quello di prima
+            self._forget_heap()
             self._running_port = self.get_server_port()
             # Un arresto di prima dal pannello non vale per questo processo: un suo crash era preso per uno stop voluto
             self.intentional_stop = False
@@ -630,14 +656,17 @@ class ServerManager:
             self.save_config(default_cfg)
         return default_cfg
 
-    def save_config(self, cfg: Optional[Dict[str, Any]] = None):
+    def save_config(self, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        """False se il file non si riesce a scrivere (disco pieno, file bloccato): vale solo fino alla chiusura."""
         if cfg:
             self.config = cfg
         try:
             # Salvataggio sicuro (mai un file a metà) con la versione precedente in config.json.bak
             write_json_atomic(self.config_path, self.config, keep_backup=True)
+            return True
         except Exception as e:
             print(f"Errore nel salvataggio della configurazione: {e}")
+            return False
 
     def add_log(self, line: str):
         line = line.rstrip("\r\n")
@@ -700,8 +729,6 @@ class ServerManager:
         target_click = click_url or getattr(self, "current_remote_url", None)
         def _do_push():
             try:
-                import json
-
                 tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else ["warning"]
                 # Firma dell'avviso: l'app mostra solo gli avvisi con firma valida e recente, così chi conosce il nome
                 # del topic non può mandare al telefono avvisi falsi né rimandare quelli vecchi
@@ -741,7 +768,7 @@ class ServerManager:
                     pass
                 if "network_sync" in tag_list:
                     self._network_sync_pending = False
-            except Exception as e:
+            except Exception:
                 if "network_sync" in (tags or ""):
                     # ntfy.sh non raggiungibile: l'indirizzo attuale verrà reinviato da _network_sync_retry_loop
                     self._network_sync_pending = True
@@ -1128,7 +1155,9 @@ class ServerManager:
                 return {"status": "error", "message": f"Cartella del server non trovata: {server_dir}"}
 
             self.intentional_stop = False
-            self._mc_stop_seen = self._mc_crash_seen = False
+            self._run_id += 1
+            self._forget_heap()
+            self._mc_stop_seen = self._mc_crash_seen = self._mc_stop_asked = False
             self.scheduled_restart_in_progress = False
             self.state = "STARTING"
             self.start_time = time.time()
@@ -1216,22 +1245,38 @@ class ServerManager:
         """PvP sui server 1.21.9+: subito con il comando se il server è acceso, altrimenti appena si accende.
         Prima pannello e app scrivevano pvp= in server.properties, che Minecraft ignora: il PvP non cambiava."""
         value = "true" if enabled else "false"
-        self.config["pvp_gamerule"] = value
-        if self.state == "ONLINE" and self.send_command(f"gamerule pvp {value}").get("status") == "success":
-            self.config.pop("pvp_pending", None)
+        now = self.state == "ONLINE" and self.send_command(f"gamerule pvp {value}").get("status") == "success"
+        with self.lock:
+            self._migrate_pvp()
+            self.config.setdefault("pvp_by_server", {})[self._pvp_key()] = {"value": value, "pending": not now}
             self.save_config()
-            return "now"
-        self.config["pvp_pending"] = value
-        self.save_config()
-        return "pending"
+        return "now" if now else "pending"
+
+    def _pvp_key(self) -> str:
+        server_dir = (self.config.get("server_dir") or "").strip()
+        return os.path.normcase(os.path.abspath(server_dir)) if server_dir else ""
+
+    def _migrate_pvp(self) -> bool:
+        """Scelta del PvP delle versioni fino alla 4.24.1, unica per tutti i server: diventa quella del server attivo."""
+        pending, value = self.config.pop("pvp_pending", None), self.config.pop("pvp_gamerule", None)
+        choice = pending or value
+        if choice in ("true", "false") and self._pvp_key():
+            self.config.setdefault("pvp_by_server", {}).setdefault(self._pvp_key(), {"value": choice, "pending": bool(pending)})
+        return pending is not None or value is not None
+
+    def pvp_choice(self) -> Dict[str, Any]:
+        """PvP scelto dal pannello per il server attivo: {"value": "true"/"false", "pending": da applicare}, {} se mai
+        scelto. Per cartella del server: prima, cambiando server, la scelta fatta per uno finiva sull'altro."""
+        return (self.config.get("pvp_by_server") or {}).get(self._pvp_key()) or {}
 
     def _apply_pending_pvp(self):
         """Server appena acceso: PvP scelto a server spento (sui server 1.21.9+)."""
-        value = self.config.get("pvp_pending")
-        if value in ("true", "false") and self.pvp_is_gamerule():
+        choice = self.pvp_choice()
+        value = choice.get("value")
+        if choice.get("pending") and value in ("true", "false") and self.pvp_is_gamerule():
             time.sleep(1)
             if self.state == "ONLINE" and self.send_command(f"gamerule pvp {value}").get("status") == "success":
-                self.config.pop("pvp_pending", None)
+                choice["pending"] = False
                 self.save_config()
                 self.add_log(f"[Pannello] PvP impostato a {value} (scelto a server spento).")
 
@@ -1326,6 +1371,9 @@ class ServerManager:
             rcon_resp = self._send_rcon_command(cmd_clean)
             if rcon_resp is not None:
                 self.add_log(f"> {cmd_clean}")
+                if rcon_resp == self.RCON_NO_REPLY:
+                    self.add_log(f"[Pannello/WARN] {RCON_NO_REPLY_MSG}")
+                    return {"status": "success", "message": RCON_NO_REPLY_MSG}
                 resp_clean = rcon_resp.strip()
                 if resp_clean:
                     self.add_log(f"[RCON] {resp_clean}")
@@ -1383,6 +1431,7 @@ class ServerManager:
                         try: self.process.kill()
                         except Exception: pass
                     self.state = "STOPPED"
+                    self._run_id += 1   # un arresto normale ancora in corso si ferma qui
                     self.process = None
                     self.psutil_proc = None
                     self.add_log("[Pannello] Processo terminato forzatamente con successo.")
@@ -1395,19 +1444,36 @@ class ServerManager:
             threading.Thread(target=self._graceful_stop_worker, args=(reason,), daemon=True).start()
             return {"status": "success", "message": "Procedura di arresto sicuro avviata."}
 
+    def _stop_target_alive(self, run_id: int) -> Optional[bool]:
+        """Il server che si sta spegnendo è ancora acceso? None se intanto è stato chiuso a forza o riavviato: prima
+        l'arresto guardava il processo del momento e mandava stop (o chiudeva a forza) al server appena riacceso."""
+        with self.lock:
+            if self._run_id != run_id:
+                return None
+            return bool((self.process and self.process.poll() is None) or
+                        (self.psutil_proc and self.psutil_proc.is_running()))
+
+    def _stop_command(self, run_id: int, cmd: str) -> Optional[Dict[str, Any]]:
+        """Comando al server che si sta spegnendo, None se non è più lui (vedi _stop_target_alive)."""
+        with self.lock:
+            return self.send_command(cmd) if self._run_id == run_id else None
+
     def _graceful_stop_worker(self, reason: str):
         with self.lock:
+            run_id = self._run_id
             # Riavvio programmato, Modalità Eco e riavvio dal pannello: prima lo stato restava ONLINE finché Minecraft
             # non si chiudeva (fino a STOP_TIMEOUT_SECONDS), mentre il pulsante Ferma mostrava già STOPPING
             if self.state in ("ONLINE", "STARTING"):
                 self.state = "RESTARTING" if self.scheduled_restart_in_progress else "STOPPING"
         try:
-            self.send_command(f"say §c[Server] ATTENZIONE: Il server si sta arrestando ({reason})")
+            self._stop_command(run_id, f"say §c[Server] ATTENZIONE: Il server si sta arrestando ({reason})")
             time.sleep(1)
-            self.send_command("save-all")
+            self._stop_command(run_id, "save-all")
             time.sleep(2)
-            stop_res = self.send_command("stop")
-            if stop_res.get("status") == "error" and self._stop_not_delivered(stop_res.get("message") or ""):
+            stop_res = self._stop_command(run_id, "stop")
+            if stop_res is None:
+                return
+            if stop_res.get("status") == "error" and self._stop_not_delivered(stop_res.get("message") or "", run_id):
                 if reason == self.ECO_STOP_REASON and not self._eco_stop_failed_alerted:
                     # Un solo avviso: la Modalità Eco ci riprova ogni eco_mode_minutes e il telefono si riempiva.
                     # Torna possibile dopo un arresto riuscito
@@ -1422,30 +1488,27 @@ class ServerManager:
             # Attesa fino a STOP_TIMEOUT_SECONDS: un server con molte mod o un mondo grande può metterci più di
             # un minuto a salvare. Prima dopo 25 s si chiudeva a forza, anche a metà del salvataggio del mondo.
             for _ in range(self.STOP_TIMEOUT_SECONDS):
-                is_alive = False
-                if self.process and self.process.poll() is None:
-                    is_alive = True
-                if self.psutil_proc and self.psutil_proc.is_running():
-                    is_alive = True
-                if not is_alive:
+                if not self._stop_target_alive(run_id):
                     break
                 time.sleep(1)
 
-            # Ancora acceso dopo STOP_TIMEOUT_SECONDS: chiusura forzata
-            still_alive = (self.process and self.process.poll() is None) or \
-                          (self.psutil_proc and self.psutil_proc.is_running())
-            if still_alive:
-                self.add_log(f"[Pannello] Il server non ha risposto a 'stop' dopo {self.STOP_TIMEOUT_SECONDS}s. Terminazione forzata...")
-                if self.psutil_proc and self.psutil_proc.is_running():
-                    for child in self.psutil_proc.children(recursive=True):
-                        try: child.kill()
-                        except Exception: pass
-                    self.psutil_proc.kill()
-                if self.process and self.process.poll() is None:
-                    try: self.process.kill()
-                    except Exception: pass
-
             with self.lock:
+                still_alive = self._stop_target_alive(run_id)
+                if still_alive is None:
+                    self._eco_stop_failed_alerted = False   # quel server si è fermato: vedi sotto
+                    return
+                # Ancora acceso dopo STOP_TIMEOUT_SECONDS: chiusura forzata
+                if still_alive:
+                    self.add_log(f"[Pannello] Il server non ha risposto a 'stop' dopo {self.STOP_TIMEOUT_SECONDS}s. Terminazione forzata...")
+                    if self.psutil_proc and self.psutil_proc.is_running():
+                        for child in self.psutil_proc.children(recursive=True):
+                            try: child.kill()
+                            except Exception: pass
+                        self.psutil_proc.kill()
+                    if self.process and self.process.poll() is None:
+                        try: self.process.kill()
+                        except Exception: pass
+
                 # _monitor_exit può aver già impostato RESTARTING e avviato il riavvio: non sovrascriverlo
                 restarting = self.state == "RESTARTING"
                 if not restarting:
@@ -1475,20 +1538,19 @@ class ServerManager:
                 # Senza questo lo stato restava STOPPING per sempre e il server non si poteva più avviare dal pannello
                 alive = (self.process and self.process.poll() is None) or \
                         (self.psutil_proc and self._proc_alive(self.psutil_proc))
-                if self.state == "STOPPING" and not alive:
+                if self._run_id == run_id and self.state == "STOPPING" and not alive:
                     self.state = "STOPPED"
 
-    def _stop_not_delivered(self, error: str) -> bool:
+    def _stop_not_delivered(self, error: str, run_id: int) -> bool:
         """Comando stop non partito: prima dopo STOP_TIMEOUT_SECONDS il server veniva chiuso a forza senza aver
         salvato il mondo (anche dalla Modalità Eco e dal riavvio programmato). Se entro STOP_CONFIRM_SECONDS
         Minecraft non si chiude e non scrive "Stopping server", l'arresto si annulla e il server resta acceso."""
         for _ in range(self.STOP_CONFIRM_SECONDS):
-            alive = (self.process and self.process.poll() is None) or                     (self.psutil_proc and self.psutil_proc.is_running())
-            if not alive or self._mc_stop_seen:
+            if not self._stop_target_alive(run_id) or self._mc_stop_seen:
                 return False
             time.sleep(1)
         with self.lock:
-            if self._mc_stop_seen:
+            if self._mc_stop_seen or self._run_id != run_id:
                 return False
             self.state = "ONLINE"
             self.intentional_stop = False
@@ -1591,10 +1653,10 @@ class ServerManager:
             else:
                 self.scheduled_enabled = bool(enabled)
             self.config["scheduled_restart_enabled"] = self.scheduled_enabled
-            self.save_config()
+            saved = self.save_config()
             status_text = "ATTIVATO" if self.scheduled_enabled else "DISATTIVATO"
             self.add_log(f"[Pannello] Riavvio automatico ogni {self._restart_interval_words()}: {status_text}")
-            return {"status": "success", "enabled": self.scheduled_enabled}
+            return {"status": "success", "enabled": self.scheduled_enabled, "saved": saved}
 
     def set_scheduled_interval(self, minutes: int) -> Dict[str, Any]:
         with self.lock:
@@ -1613,10 +1675,10 @@ class ServerManager:
             else:
                 self.auto_restart_on_crash = bool(enabled)
             self.config["auto_restart_crash"] = self.auto_restart_on_crash
-            self.save_config()
+            saved = self.save_config()
             status_text = "ATTIVATO" if self.auto_restart_on_crash else "DISATTIVATO"
             self.add_log(f"[Pannello] Riavvio automatico su crash: {status_text}")
-            return {"status": "success", "enabled": self.auto_restart_on_crash}
+            return {"status": "success", "enabled": self.auto_restart_on_crash, "saved": saved}
 
     def reset_crash_paused(self) -> Dict[str, Any]:
         with self.lock:
@@ -1806,6 +1868,8 @@ class ServerManager:
 
         if self._RE_MC_STOPPING.search(line):
             self._mc_stop_seen = True
+            if self._RE_MC_STOP_ASKED.search(line):
+                self._mc_stop_asked = True
         # Non dalle righe della chat: prima un giocatore che scriveva "Crash report saved to" faceva prendere il /stop
         # successivo per un crash (avviso e riavvio automatico)
         if any(mark in line for mark in self._MC_CRASH_MARKS) and not self._RE_CHAT_MSG.search(line):
@@ -1818,7 +1882,7 @@ class ServerManager:
             if self.state not in ("ONLINE", "STOPPING", "RESTARTING"):
                 self.state = "ONLINE"
                 self.add_log("[Pannello] SERVER MINECRAFT COMPLETAMENTE ONLINE E PRONTO!")
-                if self.config.get("pvp_pending"):
+                if self.pvp_choice().get("pending"):
                     threading.Thread(target=self._apply_pending_pvp, daemon=True).start()
 
         # 2. Player Join Detection
@@ -1979,11 +2043,16 @@ class ServerManager:
 
     def _monitor_exit(self):
         proc = self.process
+        reader = self.stdout_thread
         if not proc:
             return
 
         exit_code = proc.wait()
-        
+        if exit_code == 0 and reader is not None and not self.intentional_stop:
+            # Le ultime righe della console (rapporto di crash) devono essere già lette. Fuori dal lucchetto, che
+            # serve anche al lettore
+            reader.join(timeout=3)
+
         with self.lock:
             if self.process is not None and self.process is not proc:
                 return
@@ -2003,7 +2072,10 @@ class ServerManager:
                 # Riavvio già avviato da _graceful_stop_worker (anche quello programmato, che non segna intentional_stop):
                 # prima qui si riscriveva STOPPED e il riavvio si annullava
                 return
-            if self.intentional_stop or exit_code == 0:
+            # Minecraft esce con 0 anche dopo un crash durante il gioco (scrive il rapporto e si chiude da solo): prima
+            # valeva come arresto normale, senza notifica né riavvio automatico. Se è stato chiesto lo stop non è un crash
+            crashed = self._mc_crash_seen and not self._mc_stop_asked
+            if self.intentional_stop or (exit_code == 0 and not crashed):
                 self.state = "STOPPED"
                 self.add_log(f"[Pannello] Server arrestato (Codice di uscita: {exit_code}).")
                 return
@@ -2497,6 +2569,28 @@ class ServerManager:
             pass
         return self._cached_heap_tuple
 
+    # Per quanto la memoria deve restare oltre il 90% prima dell'avviso al telefono
+    RAM_ALERT_SECONDS = 90
+
+    def _forget_heap(self):
+        """Server appena avviato o agganciato: la memoria letta dal processo di prima non lo riguarda."""
+        self._cached_heap_tuple = None
+        self._ram_high_since = None
+
+    def _ram_really_full(self, used_gb: float, max_gb: float, now: float) -> bool:
+        """Memoria di Java oltre il 90% per RAM_ALERT_SECONDS di fila, anche dopo una pulizia (il valore è sceso ma è
+        rimasto oltre il 90%). La memoria usata conta anche quella che Java deve ancora liberare e sale e scende di
+        continuo: prima bastava una lettura e un server sano mandava "Rischio OutOfMemory" al telefono."""
+        if max_gb <= 0 or used_gb / max_gb < 0.90:
+            self._ram_high_since = None
+            return False
+        if self._ram_high_since is None:
+            self._ram_high_since, self._ram_high_gc_seen = now, False
+        elif used_gb < self._ram_last_used:
+            self._ram_high_gc_seen = True
+        self._ram_last_used = used_gb
+        return self._ram_high_gc_seen and now - self._ram_high_since >= self.RAM_ALERT_SECONDS
+
     def _uses_jvm_args_file(self) -> bool:
         """True se il server prende la RAM da user_jvm_args.txt (Forge/NeoForge moderni), False se dal comando java."""
         try:
@@ -2568,6 +2662,8 @@ class ServerManager:
             mc_rss_gb = 0
             mc_cpu = 0
             max_mc_ram = self.get_configured_max_ram_gb()
+            heap_info = None
+            heap_limit_gb = max_mc_ram
 
             if self.psutil_proc and self.psutil_proc.is_running():
                 try:
@@ -2582,6 +2678,8 @@ class ServerManager:
                         mc_ram_gb = heap_used_gb
                         if heap_tot_gb > 0:
                             max_mc_ram = heap_tot_gb
+                            # Java parte da -Xms e cresce fino a -Xmx: il limite è il massimo, non la parte già presa
+                            heap_limit_gb = max(heap_limit_gb, heap_tot_gb)
                         mc_ram_mb = round(heap_used_gb * 1024, 1)
                     else:
                         mc_ram_gb = min(max_mc_ram, mc_rss_gb)
@@ -2649,13 +2747,16 @@ class ServerManager:
                 })
 
             # Check Resource Overload Alerts (with cooldowns to prevent spam)
-            if self.state == "ONLINE" and max_mc_ram > 0 and (mc_ram_gb / max_mc_ram) >= 0.90:
+            # Solo con la memoria letta da jcmd: senza, si conosce quella del processo, che con -Xms = -Xmx è sempre piena
+            if self.state != "ONLINE" or not heap_info:
+                self._ram_high_since = None
+            elif self._ram_really_full(mc_ram_gb, heap_limit_gb, now):
                 if (now - self._last_ram_alert_time) > 600: # 10 min cooldown
                     self._last_ram_alert_time = now
-                    pct_val = int((mc_ram_gb / max_mc_ram) * 100)
+                    pct_val = int((mc_ram_gb / heap_limit_gb) * 100)
                     self.send_push_notification(
                         title="Allarme Memoria Server",
-                        message=f"Il server Minecraft sta usando {mc_ram_gb} GB su {max_mc_ram} GB allocati ({pct_val}% RAM)! Rischio OutOfMemory.",
+                        message=f"Il server Minecraft sta usando {mc_ram_gb} GB su {heap_limit_gb} GB allocati ({pct_val}% RAM)! Rischio OutOfMemory.",
                         priority="high",
                         tags="warning,fire"
                     )
@@ -3195,9 +3296,9 @@ class ServerManager:
             self.eco_mode_minutes = max(5, minutes)
             self.config["eco_mode_enabled"] = enabled
             self.config["eco_mode_minutes"] = self.eco_mode_minutes
-            self.save_config()
+            saved = self.save_config()
             self.add_log(f"[Pannello] Modalità Eco impostata: {'Attiva' if enabled else 'Disattivata'} ({self.eco_mode_minutes} min vuoto).")
-            return {"status": "success", "enabled": self.eco_mode_enabled, "minutes": self.eco_mode_minutes}
+            return {"status": "success", "enabled": self.eco_mode_enabled, "minutes": self.eco_mode_minutes, "saved": saved}
 
     def set_anti_lag(self, enabled: bool, auto_clean: bool = True) -> Dict[str, Any]:
         with self.lock:
@@ -3205,9 +3306,9 @@ class ServerManager:
             self.anti_lag_auto_clean = auto_clean
             self.config["anti_lag_enabled"] = enabled
             self.config["anti_lag_auto_clean"] = auto_clean
-            self.save_config()
+            saved = self.save_config()
             self.add_log(f"[Pannello] Anti-Lag Watchdog impostato: {'Attivo' if enabled else 'Disattivo'} (Auto-Clean: {'Attivo' if auto_clean else 'Disattivo'}).")
-            return {"status": "success", "enabled": self.anti_lag_enabled, "auto_clean": self.anti_lag_auto_clean}
+            return {"status": "success", "enabled": self.anti_lag_enabled, "auto_clean": self.anti_lag_auto_clean, "saved": saved}
 
     def list_config_files(self) -> Dict[str, Any]:
         s_dir = self.config.get("server_dir", "")
@@ -3291,8 +3392,7 @@ class ServerManager:
         if not os.path.isfile(safe_path):
             return {"status": "error", "message": f"File non trovato: {rel_path}"}
         try:
-            with open(safe_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+            content, encoding = read_text_keep_encoding(safe_path)
             bak_path = safe_path + ".bak"
             bak_exists = os.path.isfile(bak_path)
             bak_size_str = f"{round(os.path.getsize(bak_path) / 1024, 1)} KB" if bak_exists else None
@@ -3300,9 +3400,12 @@ class ServerManager:
                 "status": "success",
                 "rel_path": rel_path,
                 "content": content,
+                "encoding": encoding,
                 "backup_exists": bak_exists,
                 "backup_size_str": bak_size_str
             }
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}   # non è testo: aprendolo e salvandolo si rovinerebbe
         except Exception as e:
             return {"status": "error", "message": f"Errore lettura file: {e}"}
 
@@ -3312,11 +3415,12 @@ class ServerManager:
         if not self._inside_dir(s_dir, safe_path):
             return {"status": "error", "message": "Accesso non autorizzato fuori dalla cartella server"}
         try:
+            data = encode_like(safe_path, content)   # stessa codifica del file che c'è già
             # Create a safety backup (.bak) if the file already exists
             if os.path.isfile(safe_path):
                 bak_path = safe_path + ".bak"
                 shutil.copy2(safe_path, bak_path)
-            write_text_atomic(safe_path, content)
+            write_bytes_atomic(safe_path, data)
             self.add_log(f"[Pannello] File salvato: {rel_path} (backup di sicurezza .bak creato)")
             return {"status": "success", "rel_path": rel_path, "backup_created": True}
         except Exception as e:
@@ -3332,8 +3436,10 @@ class ServerManager:
             return {"status": "error", "message": f"Nessun file di backup (.bak) trovato per: {rel_path}"}
         try:
             shutil.copy2(bak_path, safe_path)
-            with open(safe_path, "r", encoding="utf-8", errors="replace") as f:
-                restored_content = f.read()
+            try:
+                restored_content = read_text_keep_encoding(safe_path)[0]
+            except ValueError:
+                restored_content = ""   # ripristinato, ma non è testo da mostrare
             self.add_log(f"[Pannello] Backup ripristinato per il file: {rel_path}")
             return {
                 "status": "success",

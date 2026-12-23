@@ -34,7 +34,7 @@ LINUX_MANIFEST_NAME = "linux_version.json"
 RELEASES_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=100&page={{page}}"
 RELEASES_MAX_PAGES = 10
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # rientrante: check_for_update chiama status() con il lock già preso
 # Motivo per non installare adesso (server acceso, backup o ripristino in corso) o None; impostato da app.py.
 # Si controlla anche a download finito: l'installer chiude il programma, e prima un ripristino avviato durante il
 # download si interrompeva a metà
@@ -158,8 +158,10 @@ def _download_worker(manifest: Dict[str, Any]):
         if IS_LINUX:
             _run_linux_update(dest)
         else:
+            # --dir: con una cartella d'installazione scelta dall'utente l'installer aggiornava quella predefinita, e il
+            # programma in uso restava vecchio. Gli installer che non conoscono --dir lo ignorano.
             # L'installer chiude da solo pannello, backend ed eventuale vecchio tunnel (versioni precedenti alla 4.10) prima di sostituire i file (Installer.cs, avvio)
-            subprocess.Popen([dest, "--update"], close_fds=True, creationflags=DETACHED_PROCESS)
+            subprocess.Popen([dest, "--update"] + _installed_dir_args(), close_fds=True, creationflags=DETACHED_PROCESS)
     except Exception as e:
         with _lock:
             _state["error"] = f"Aggiornamento non riuscito: {e}"
@@ -168,7 +170,15 @@ def _download_worker(manifest: Dict[str, Any]):
             _state["downloading"] = False
 
 
-def _run_linux_update(archive: str):
+def _installed_dir_args(app_dir: str = "") -> list:
+    """["--dir", cartella] se il programma gira da una cartella installata; [] dalla cartella di sviluppo."""
+    app_dir = app_dir or os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(app_dir, "launcher_config.json")) or os.path.exists(os.path.join(app_dir, ".git")):
+        return []
+    return ["--dir", app_dir]
+
+
+def _run_linux_update(archive: str, app_dir: str = ""):
     """Estrae il pacchetto e avvia install.sh --update fuori dal servizio: lo script riavvia voxarium.service, e
     systemd chiuderebbe con il servizio anche i processi avviati da lui (systemd-run li mette in un'unità a parte)."""
     dest_dir = tempfile.mkdtemp(prefix="voxarium_update_")
@@ -182,7 +192,15 @@ def _run_linux_update(archive: str):
     if not os.path.isfile(script):
         raise ValueError("install.sh mancante nel pacchetto")
     cmd = ["sh", script, "--update"]
+    # Installato in una cartella scelta con VOXARIUM_DIR: senza ripassarla lo script installava in quella predefinita,
+    # senza impostazioni, e il servizio passava a quella
+    env = dict(os.environ)
+    app_dir = app_dir or os.path.dirname(os.path.abspath(__file__))
+    installed = os.path.isdir(os.path.join(app_dir, "venv"))
+    if installed:
+        env["VOXARIUM_DIR"] = app_dir
     if shutil.which("systemd-run"):
-        cmd = ["systemd-run", "--user", "--collect", "--unit", "voxarium-update"] + cmd
-    subprocess.Popen(cmd, close_fds=True, start_new_session=True, creationflags=0,
+        cmd = (["systemd-run", "--user", "--collect", "--unit", "voxarium-update"]
+               + ([f"--setenv=VOXARIUM_DIR={app_dir}"] if installed else []) + cmd)
+    subprocess.Popen(cmd, close_fds=True, start_new_session=True, creationflags=0, env=env,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

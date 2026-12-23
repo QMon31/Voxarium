@@ -3,8 +3,11 @@ from fastapi import HTTPException
 from fastapi import Request
 import os
 import re
+from typing import Optional
 from fastapi import APIRouter
-from platform_utils import write_text_atomic
+from pydantic import BaseModel
+import instance_manager
+from platform_utils import CONFIG_NOT_SAVED_MSG, write_text_atomic
 
 from app import (
     CloudSyncRequest, PropertiesUpdateRequest, backup_mgr, is_safe_server_path, manager,
@@ -12,6 +15,23 @@ from app import (
 )
 
 router = APIRouter()
+
+SERVER_SWITCHED_MSG = "Il server attivo è cambiato: ricarica la pagina prima di salvare."
+
+
+class InstanceCheckRequest(BaseModel):
+    instance_id: Optional[str] = None
+
+
+class PropertiesSaveRequest(PropertiesUpdateRequest):
+    instance_id: Optional[str] = None
+
+
+def _refuse_if_server_switched(instance_id: Optional[str]):
+    """Server attivo diverso da quello mostrato quando il pannello ha letto i dati: prima, cambiando server da un altro
+    dispositivo, si salvavano le proprietà di un server sull'altro. Pannelli e app vecchi non mandano instance_id."""
+    if instance_id and instance_id != instance_manager.get_active_instance().get("id"):
+        raise HTTPException(status_code=409, detail=SERVER_SWITCHED_MSG)
 
 
 def _validate_raw_server_port(raw_text: str):
@@ -54,7 +74,7 @@ def api_get_server_properties(request: Request):
         # dal server acceso, altrimenti quello scelto dal pannello (prima mostravano sempre "attivo")
         value = manager.read_gamerules(["pvp"]).get("pvp") if manager.state == "ONLINE" else None
         if value is None:
-            value = (manager.config.get("pvp_pending") or manager.config.get("pvp_gamerule") or "true") != "false"
+            value = manager.pvp_choice().get("value", "true") != "false"
         props["pvp"] = "true" if value else "false"
     # Mask rcon.password before returning raw_text / props
     raw_text = re.sub(r"(?m)^(rcon\.password=).*$", r"\1********", raw_text)
@@ -84,8 +104,9 @@ def api_get_server_properties(request: Request):
     }
 
 @router.post("/api/server/properties/restore-backup")
-def api_restore_server_properties_backup(request: Request):
+def api_restore_server_properties_backup(request: Request, req: Optional[InstanceCheckRequest] = None):
     verify_admin_access(request)
+    _refuse_if_server_switched(req.instance_id if req else None)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     server_dir = (manager.config.get("server_dir") or "").strip()
@@ -120,8 +141,9 @@ def api_restore_server_properties_backup(request: Request):
         raise HTTPException(status_code=500, detail=f"Errore durante il ripristino del backup: {e}")
 
 @router.post("/api/server/properties")
-def api_save_server_properties(req: PropertiesUpdateRequest, request: Request):
+def api_save_server_properties(req: PropertiesSaveRequest, request: Request):
     verify_admin_access(request)
+    _refuse_if_server_switched(getattr(req, "instance_id", None))
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     server_dir = (manager.config.get("server_dir") or "").strip()
@@ -146,7 +168,11 @@ def api_save_server_properties(req: PropertiesUpdateRequest, request: Request):
         try:
             write_content = req.raw
             if "rcon.password=********" in write_content:
-                write_content = re.sub(r"(?m)^rcon\.password=\*{8}$", f"rcon.password={current_rcon_pw}", write_content)
+                write_content = re.sub(
+                    r"(?m)^rcon\.password=\*{8}[ \t]*(\r?)$",
+                    lambda m: f"rcon.password={current_rcon_pw}{m.group(1)}",
+                    write_content,
+                )
             if os.path.isfile(props_path):
                 import shutil
                 shutil.copy2(props_path, props_path + ".bak")
@@ -273,6 +299,8 @@ def api_set_backup_cloud_config(req: CloudSyncRequest, request: Request):
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Impossibile creare o accedere alla cartella cloud specificata: {e}")
     manager.config["cloud_backup_dir"] = target
-    manager.save_config()
+    saved = manager.save_config()
     backup_mgr.set_cloud_sync_dir(target if target else None)
+    if not saved:
+        raise HTTPException(status_code=507, detail=CONFIG_NOT_SAVED_MSG)
     return {"status": "success", "cloud_sync_dir": target}

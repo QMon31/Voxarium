@@ -14,6 +14,8 @@ import android.os.Looper;
 
 public class ApiClient {
     private static final ExecutorService executor = Executors.newFixedThreadPool(4);
+    // Richieste lente (il PC scorre tutta la cartella del server): a parte, così non bloccano le altre
+    private static final ExecutorService slowExecutor = Executors.newFixedThreadPool(2);
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public interface ApiCallback {
@@ -29,20 +31,29 @@ public class ApiClient {
         }
     }
 
+    /** Peso del backup e spazio occupato: con tanti file il PC ci mette più dei 5 secondi delle altre letture. */
+    private static boolean isSlowRead(String url) {
+        return url != null && (url.endsWith("/api/backup/estimate") || url.endsWith("/api/storage/breakdown"));
+    }
+
     public static void get(final String urlStr, final String token, final int timeoutMs, final ApiCallback callback) {
-        executor.execute(new Runnable() {
+        final boolean slow = isSlowRead(urlStr);
+        (slow ? slowExecutor : executor).execute(new Runnable() {
             @Override
             public void run() {
                 HttpURLConnection conn = null;
+                boolean connected = false;
                 try {
                     URL url = new URL(urlStr);
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(timeoutMs > 0 ? timeoutMs : 3000);
-                    conn.setReadTimeout(5000);
+                    conn.setReadTimeout(slow ? 60000 : 5000);
                     if (token != null && !token.isEmpty()) {
                         conn.setRequestProperty("X-Admin-Token", token);
                     }
+                    conn.connect();
+                    connected = true;
                     int code = conn.getResponseCode();
                     InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
                     String response = readStream(is);
@@ -57,11 +68,16 @@ public class ApiClient {
                         if (isHtml) {
                             postError(callback, I18n.t("net.server_non_momento_raggiungibile_http", code));
                         } else {
-                            postError(callback, "HTTP " + code + ": " + errorDetail(response));
+                            postError(callback, "HTTP " + code + ": " + (code == 429 ? response : errorDetail(response)));
                         }
                     }
                 } catch (final Exception e) {
-                    postError(callback, e.getMessage() != null ? e.getMessage() : I18n.t("net.errore_connessione"));
+                    if (connected && e instanceof java.net.SocketTimeoutException) {
+                        // PC raggiunto ma lento: prima l'app passava a internet e gli ripeteva la stessa richiesta
+                        postError(callback, slowReadMessage());
+                    } else {
+                        postError(callback, e.getMessage() != null ? e.getMessage() : I18n.t("net.errore_connessione"));
+                    }
                 } finally {
                     if (conn != null) conn.disconnect();
                 }
@@ -114,7 +130,7 @@ public class ApiClient {
                         if (isHtml) {
                             postError(callback, I18n.t("net.server_non_momento_raggiungibile_http", code));
                         } else {
-                            postError(callback, "HTTP " + code + ": " + errorDetail(response));
+                            postError(callback, "HTTP " + code + ": " + (code == 429 ? response : errorDetail(response)));
                         }
                     }
                 } catch (final Exception e) {
@@ -135,13 +151,18 @@ public class ApiClient {
         return I18n.t("net.pc_non_ha_risposto_in_tempo");
     }
 
+    private static String slowReadMessage() {
+        return I18n.t("net.pc_lento_riprova");
+    }
+
     /**
-     * L'errore è una risposta del PC (codice HTTP) o un comando partito senza risposta in tempo: il PC è raggiungibile
+     * L'errore è una risposta del PC (codice HTTP) o una richiesta partita senza risposta in tempo: il PC è raggiungibile
      * o ha già ricevuto il comando, quindi non si cambia indirizzo e non si ripete la richiesta.
      */
     public static boolean isFinalError(String error) {
         if (error == null) return false;
-        return error.matches("(?s)HTTP [45]\\d\\d:.*") || error.equals(noReplyMessage());
+        return error.matches("(?s)HTTP [45]\\d\\d:.*") || error.equals(noReplyMessage())
+            || error.equals(slowReadMessage());
     }
 
     public static final int HOST_SAME = 0, HOST_OTHER = 1, HOST_UNREACHABLE = 2;
@@ -257,7 +278,8 @@ public class ApiClient {
         }
     }
 
-    /** Risposta d'errore del PC ({"detail": "..."}): solo il messaggio invece di tutto il JSON. */
+    /** Risposta d'errore del PC ({"detail": "..."}): solo il messaggio invece di tutto il JSON. Non per il 429 (PIN
+     *  bloccato): MainActivity.authLockMessage legge da lì "retry_after", e senza diceva sempre 10 minuti. */
     private static String errorDetail(String response) {
         try {
             Object d = new org.json.JSONObject(response).opt("detail");

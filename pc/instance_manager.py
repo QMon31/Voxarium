@@ -40,6 +40,9 @@ def _drop_stale_default(data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return kept
 
 
+_NEOFORGE_CHECKED = set()   # id dei server NeoForge già controllati in questo avvio
+
+
 def _fix_detected_versions(instances: List[Dict[str, Any]]) -> bool:
     """Server collegati con le versioni precedenti: NeoForge con il numero di NeoForge come versione di Minecraft
     (21.1.77) e modpack CurseForge con tipo "curseforge". Si correggono una volta; True se qualcosa è cambiato."""
@@ -52,6 +55,29 @@ def _fix_detected_versions(instances: List[Dict[str, Any]]) -> bool:
         if t == "neoforge" and m and 2 <= int(m.group(1)) < 26:
             inst["mc_version"] = neoforge_to_mc_version(v) or v
             changed = changed or inst["mc_version"] != v
+        if t == "neoforge" and re.match(r"^\d{2}\.\d+$", v) and int(v.split(".")[0]) >= 26 \
+                and inst.get("id") not in _NEOFORGE_CHECKED:
+            # Server creati dal pannello come "26.1" con NeoForge 26.1.2.x: la versione vera è quella installata
+            s_dir = inst.get("server_dir") or ""
+            lib = os.path.join(s_dir, "libraries", "net", "neoforged", "neoforge")
+            if s_dir and os.path.isdir(lib):
+                _NEOFORGE_CHECKED.add(inst.get("id"))
+                try:
+                    with open(os.path.join(s_dir, inst.get("server_run_bat") or DEFAULT_LAUNCH_SCRIPT), "r",
+                              encoding="utf-8", errors="ignore") as f:
+                        script = f.read().lower()
+                except OSError:
+                    script = ""
+                try:
+                    dirs = _version_dirs(lib)
+                except OSError:
+                    dirs = []
+                real = neoforge_to_mc_version(_pick_version(dirs, script)) if dirs else ""
+                if real.startswith(v + "."):
+                    if inst.get("name") == f"Server Neoforge {v}":
+                        inst["name"] = f"Server Neoforge {real}"
+                    inst["mc_version"] = real
+                    changed = True
         if t == "curseforge" and inst.get("server_dir") and os.path.isdir(inst["server_dir"]):
             try:
                 det = detect_server_details(inst["server_dir"])

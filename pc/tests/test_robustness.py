@@ -318,14 +318,15 @@ class BackupRotationAndRestoreTest(unittest.TestCase):
         self.assertTrue(os.path.exists(old[0]))     # la più recente rimasta
         self.assertTrue(os.path.exists(self.bm.target_path))
 
-    def test_last_backup_never_removed_to_make_room(self):
+    def test_no_copy_removed_when_space_is_not_enough_anyway(self):
         for i in range(2):
             self._write("world/level.dat", f"versione {i}")
             self._backup(time.time() - 86400 + i * 3600)
         with mock.patch.object(self.bm_mod.shutil, "disk_usage", lambda _p: mock.Mock(free=0)):
             self.bm._make_room(10 ** 12)                # spazio che non basta mai
         self.assertTrue(os.path.exists(self.bm.target_path))
-        self.assertEqual(self.bm.old_copies(self.bm.target_path), [])
+        # Prima si cancellavano le copie vecchie e il backup nuovo falliva lo stesso
+        self.assertEqual(len(self.bm.old_copies(self.bm.target_path)), 1)
 
     def test_disk_full_keeps_last_backup_and_says_so(self):
         self._write("world/level.dat", "buono")
@@ -1110,12 +1111,12 @@ class PaperConsoleTest(unittest.TestCase):
             m.state = "STOPPED"
             res = m.save_server_properties({"pvp": "true"})
             self.assertEqual(res["pvp_gamerule"], "pending")
-            self.assertEqual(m.config["pvp_pending"], "true")
+            self.assertEqual(m.pvp_choice(), {"value": "true", "pending": True})
             m.state = "ONLINE"
             res = m.save_server_properties({"pvp": "false", "motd": "y"})
             self.assertEqual(res["pvp_gamerule"], "now")
             self.assertEqual(sent[-1], "gamerule pvp false")
-            self.assertNotIn("pvp_pending", m.config)
+            self.assertFalse(m.pvp_choice()["pending"])
 
     def test_heal_really_heals_and_chat_does_not_restart(self):
         m = self.m
@@ -2154,6 +2155,249 @@ class BugCheck20261110Test(unittest.TestCase):
             self.assertTrue(instance_manager.switch_instance("b", manager=m).get("success"))
         self.assertEqual((m.state, m.crash_countdown, m.crash_history, m.auto_restart_paused),
                          ("STOPPED", 0, [], False))
+
+
+class Point1BugfixesTest(unittest.TestCase):
+    """Test di regressione per i 5 bug operativi del punto 1."""
+
+    def test_file_manager_upload_subfolder_and_auth_download(self):
+        import asyncio
+        import file_manager
+        with open(os.path.join(ROOT, "routes", "files.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = ""):', src)
+        self.assertIn('target_rel = path or subpath or ""', src)
+
+        # Verifica reale dell'upload in sottocartella con path e subpath
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        sub = os.path.join(d, "plugins", "sub")
+        os.makedirs(sub)
+
+        class FakeReq:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            async def stream(self):
+                yield self._payload
+
+        async def _save(req, dst):
+            total = 0
+            with open(dst, "wb") as out:
+                async for chunk in req.stream():
+                    out.write(chunk)
+                    total += len(chunk)
+            return total
+
+        node = next(n for n in ast.parse(src).body
+                    if isinstance(n, ast.AsyncFunctionDef) and n.name == "api_files_upload")
+        node.decorator_list = []
+        ns = {
+            "os": os,
+            "Request": object,
+            "HTTPException": RuntimeError,
+            "verify_admin_access": lambda r: None,
+            "backup_mgr": mock.Mock(is_running=False),
+            "get_server_dir_path": lambda: d,
+            "file_manager": file_manager,
+            "save_upload": _save,
+        }
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "routes/files.py", "exec"), ns)
+        fn = ns["api_files_upload"]
+        asyncio.run(fn(FakeReq(b"via-path"), filename="a.txt", path="plugins/sub"))
+        asyncio.run(fn(FakeReq(b"via-subpath"), filename="b.txt", subpath="plugins/sub"))
+        self.assertTrue(os.path.isfile(os.path.join(sub, "a.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(sub, "b.txt")))
+        self.assertFalse(os.path.exists(os.path.join(d, "a.txt")))
+        self.assertFalse(os.path.exists(os.path.join(d, "b.txt")))
+
+        with open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8") as f:
+            js = f.read()
+        self.assertIn("/api/files/upload?path=${encodeURIComponent(currentFileManagerPath)}", js)
+        self.assertIn("async function downloadFileManagerItem(relPath, filename)", js)
+        self.assertNotIn('<a href="/api/files/download?subpath=', js)
+
+    def test_crash_banner_safe_after_paused_state(self):
+        with open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8") as f:
+            js = f.read()
+        i = js.index("// 2. Crash Banner")
+        block = js[i:i + 900]
+        self.assertIn("const cp = data.crash_protection || {};", block)
+        self.assertNotIn("countdownVal.textContent", block)
+
+    def test_installer_preserves_home_gateway_proof_key_and_launcher_kills_python_dir(self):
+        with open(os.path.join(ROOT, "Installer.cs"), encoding="utf-8") as f:
+            inst = f.read()
+        blk = inst[inst.index("// Write launcher_config.json"):inst.index("File.WriteAllText(launcherCfgPath")]
+        self.assertIn('ReadConfigString(oldCfg, "home_gateway")', blk)
+        self.assertIn('ReadConfigString(oldCfg, "proof_key")', blk)
+        self.assertIn('\\"home_gateway\\"', blk)
+        self.assertIn('\\"proof_key\\"', blk)
+
+        with open(os.path.join(ROOT, "Launcher.cs"), encoding="utf-8") as f:
+            lch = f.read()
+        kstart = lch.index("static void KillPythonBackend()")
+        kbody = lch[kstart:kstart + 1500]
+        self.assertIn('Path.Combine(appDir, "python")', kbody)
+        self.assertIn('Path.Combine(appDir, "runtime")', kbody)
+
+    def test_restore_sets_worker_thread_and_rolls_back_cleanup_phase(self):
+        import backup_manager as bmod
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        srv = os.path.join(d, "server")
+        os.makedirs(os.path.join(srv, "world"))
+        os.makedirs(os.path.join(srv, "extra_a"))
+        os.makedirs(os.path.join(srv, "extra_b"))
+        with open(os.path.join(srv, "server.properties"), "w", encoding="utf-8") as f:
+            f.write("server-port=25565\n")
+        extra_a_file = os.path.join(srv, "extra_a", "new1.txt")
+        extra_b_file = os.path.join(srv, "extra_b", "new2.txt")
+        with open(extra_a_file, "wb") as f:
+            f.write(b"extra-a-content")
+        with open(extra_b_file, "wb") as f:
+            f.write(b"extra-b-content")
+
+        desktop = os.path.join(d, "desktop")
+        os.makedirs(desktop)
+        bm = bmod.BackupManager(srv, desktop)
+        with zipfile.ZipFile(bm.target_path, "w") as zf:
+            zf.writestr("server.properties", "server-port=25565\n")
+            zf.writestr(bmod.BACKUP_INFO_NAME, json.dumps({"format": 2, "server_dir": srv}))
+
+        real_rmdir = bmod.os.rmdir
+        cancelled = {"done": False}
+
+        def cancel_after_first_rmdir(path):
+            real_rmdir(path)
+            if not cancelled["done"]:
+                cancelled["done"] = True
+                bm.cancel_requested = True
+
+        with mock.patch.object(bmod.os, "rmdir", side_effect=cancel_after_first_rmdir):
+            res = bm.start_restore(is_server_stopped=True)
+            self.assertEqual(res.get("status"), "success")
+            self.assertIsNotNone(bm._worker_thread)
+            bm._worker_thread.join(timeout=10)
+            self.assertFalse(bm._worker_thread.is_alive())
+
+        self.assertTrue(cancelled["done"])
+        self.assertEqual(bm.progress.get("status"), bmod.RESTORE_CANCELLED_MSG)
+        self.assertTrue(os.path.isfile(extra_a_file))
+        self.assertTrue(os.path.isfile(extra_b_file))
+        with open(extra_a_file, "rb") as f:
+            self.assertEqual(f.read(), b"extra-a-content")
+        with open(extra_b_file, "rb") as f:
+            self.assertEqual(f.read(), b"extra-b-content")
+        self.assertFalse(os.path.isfile(bm._restore_marker_path()))
+
+    def test_mod_updates_cache_isolated_by_loader_and_version(self):
+        import modrinth_store as ms
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        mods_dir = os.path.join(d, "mods")
+        os.makedirs(mods_dir)
+        jar_path = os.path.join(mods_dir, "demo-1.0.jar")
+        with open(jar_path, "wb") as f:
+            f.write(b"demo-jar-bytes")
+        sha1 = ms.calculate_file_sha1(jar_path)
+
+        class FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        def fake_urlopen(req, timeout=15):
+            payload = json.loads(req.data.decode("utf-8"))
+            loader_tag = payload["loaders"][0]
+            ver_tag = payload["game_versions"][0]
+            resp = {
+                sha1: {
+                    "project_id": "proj1",
+                    "version_number": f"2.0-{loader_tag}-{ver_tag}",
+                    "files": [{
+                        "primary": True,
+                        "filename": f"demo-2.0-{loader_tag}.jar",
+                        "url": f"https://cdn.modrinth.com/data/proj1/demo-2.0-{loader_tag}.jar",
+                        "size": 123,
+                        "hashes": {"sha1": "0" * 40},
+                    }],
+                }
+            }
+            return FakeResp(json.dumps(resp).encode("utf-8"))
+
+        ms.invalidate_updates_cache(d)
+        with mock.patch.object(ms.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res_fabric = ms.check_installed_mods_updates(d, loader="fabric", mc_version="1.21.1", force=False)
+            res_forge = ms.check_installed_mods_updates(d, loader="forge", mc_version="1.20.1", force=False)
+            res_fabric_cached = ms.get_cached_or_check_updates(d, loader="fabric", mc_version="1.21.1", force=False)
+
+        self.assertEqual(res_fabric["updates"][0]["version_number"], "2.0-fabric-1.21.1")
+        self.assertEqual(res_forge["updates"][0]["version_number"], "2.0-forge-1.20.1")
+        self.assertEqual(res_fabric_cached["updates"][0]["version_number"], "2.0-fabric-1.21.1")
+
+        ms.invalidate_updates_cache(d)
+        norm_d = os.path.normcase(os.path.abspath(d))
+        self.assertFalse(any(isinstance(k, tuple) and k[0] == norm_d for k in ms.MOD_UPDATES_CACHE))
+
+        with open(os.path.join(ROOT, "routes", "mods.py"), encoding="utf-8") as f:
+            mods_src = f.read()
+        self.assertGreaterEqual(mods_src.count("modrinth_store.invalidate_updates_cache("), 4)
+        with open(os.path.join(ROOT, "routes", "store.py"), encoding="utf-8") as f:
+            store_src = f.read()
+        self.assertIn("installed_loader=inst_loader", store_src)
+        self.assertIn("installed_mc_version=inst_version", store_src)
+
+    def test_rcon_password_preserved_with_crlf_and_backslashes(self):
+        import re
+        from platform_utils import write_text_atomic
+        with open(os.path.join(ROOT, "routes", "properties_metrics.py"), encoding="utf-8") as f:
+            src = f.read()
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        props_path = os.path.join(d, "server.properties")
+        secret_pw = r"my\1pass\!end\g<0>"
+        with open(props_path, "wb") as f:
+            f.write(f"server-port=25565\r\nrcon.password={secret_pw}\r\nmotd=Old\r\n".encode("utf-8"))
+
+        node = next(n for n in ast.parse(src).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "api_save_server_properties")
+        node.decorator_list = []
+        fake_mgr = mock.Mock(config={"server_dir": d}, state="STOPPED")
+        fake_mgr.get_server_port.return_value = 25565
+        ns = {
+            "os": os,
+            "re": re,
+            "Request": object,
+            "SavePropertiesRequest": object,
+            "HTTPException": RuntimeError,
+            "verify_admin_access": lambda r: None,
+            "backup_mgr": mock.Mock(is_running=False),
+            "manager": fake_mgr,
+            "_validate_raw_server_port": lambda raw: None,
+            "_refuse_if_server_switched": lambda i: None,
+            "write_text_atomic": write_text_atomic,
+            "request_minecraft_port_sync": lambda: None,
+            "minecraft_port_error": lambda p: None,
+        }
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "routes/properties_metrics.py", "exec"), ns)
+        req = mock.Mock(raw="server-port=25565\r\nrcon.password=********\r\nmotd=New\r\n", properties=None)
+        res = ns["api_save_server_properties"](req, None)
+        self.assertEqual(res.get("status"), "ok")
+        with open(props_path, "r", encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f]
+        self.assertIn(f"rcon.password={secret_pw}", lines)
+        self.assertIn("motd=New", lines)
+        self.assertNotIn("rcon.password=********", lines)
 
 
 if __name__ == "__main__":

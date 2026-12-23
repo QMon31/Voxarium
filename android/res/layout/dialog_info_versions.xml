@@ -83,14 +83,23 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Novità per telefono (v4.13.12)"
-                android:tag="t:ui.novita_telefono|v4.13.12"
+                android:text="Novità per telefono (v4.14.0)"
+                android:tag="t:ui.novita_telefono|v4.14.0"
                 android:textColor="#f4f4f5"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="8dp" />
 
             <!-- CONTENUTO NOVITÀ TELEFONO -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Novità (v4.14.0): tre profili batteria per gli avvisi (Smart, Eco e 24/7): con Smart l'app resta in ascolto solo quando il server è acceso; impostazioni dell'app in una sezione propria, dalla rotella in alto; un avviso toccato apre la sezione giusta; «Ripristino completato» compare solo se il PC lo conferma; gli avvisi ripartono da soli dopo l'aggiornamento dell'app; widget più affidabile; segnala se il PC non riesce a salvare le impostazioni."
+                    android:tag="t:ui.novita_v4_14_0_batteria"
+                    android:textColor="#c4c4c8"
+                    android:textSize="12sp"
+                    android:layout_marginBottom="6dp" />
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -310,6 +319,16 @@
                 android:background="#0f0f11"
                 android:padding="12dp"
                 android:layout_marginBottom="8dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="• v4.14.0 (Build 124):
+Profili batteria, impostazioni dell'app in una sezione propria, avvisi e ripristino più affidabili."
+                    android:tag="t:ui.v4_14_0_build_124_batteria"
+                    android:textColor="#c4c4c8"
+                    android:textSize="12sp"
+                    android:layout_marginBottom="4dp" />
 
                 <TextView
                     android:layout_width="match_parent"

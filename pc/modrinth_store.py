@@ -27,11 +27,30 @@ def _modrinth_url_ok(url: Optional[str]) -> bool:
     host = urllib.parse.urlparse(url or "").hostname or ""
     return (url or "").startswith("https://") and (host == "modrinth.com" or host.endswith(".modrinth.com"))
 
+_CACHE_LOCK = threading.Lock()
 CACHE_STORE: Dict[str, Any] = {}
 CACHE_TTL = 300  # 5 minutes cache
 
-MOD_UPDATES_CACHE: Dict[str, Any] = {}
+MOD_UPDATES_CACHE: Dict[Any, Any] = {}
 MOD_UPDATES_CACHE_TTL = 900  # 15 minutes cache for mod updates
+
+
+def _updates_cache_key(server_dir: str, loader: str = "", mc_version: str = "") -> Tuple[str, str, str]:
+    norm_dir = os.path.normcase(os.path.abspath(server_dir)) if server_dir else ""
+    return (norm_dir, (loader or "").strip().lower(), (mc_version or "").strip())
+
+
+def invalidate_updates_cache(server_dir: Optional[str] = None) -> None:
+    """Invalida la cache di ricerca e gli aggiornamenti mod in cache per il server indicato (o per tutti)."""
+    with _CACHE_LOCK:
+        CACHE_STORE.clear()
+        if not server_dir:
+            MOD_UPDATES_CACHE.clear()
+            return
+        norm_dir = os.path.normcase(os.path.abspath(server_dir))
+        for k in list(MOD_UPDATES_CACHE.keys()):
+            if k == server_dir or (isinstance(k, tuple) and len(k) >= 1 and k[0] == norm_dir):
+                MOD_UPDATES_CACHE.pop(k, None)
 
 USER_AGENT = "ControlloServerMinecraft/5.0.0 (admin@local)"
 
@@ -51,7 +70,7 @@ def calculate_file_sha1(file_path: str) -> str:
         return ""
 
 
-def get_loader_filters(loader: str, folder: str = "mods") -> List[str]:
+def get_loader_filters(loader: str, folder: str = "mods", mc_version: str = "") -> List[str]:
     """Returns the list of compatible loaders for Modrinth API filtering."""
     if folder == "plugins":
         return ["paper", "spigot", "purpur", "bukkit"]
@@ -62,7 +81,9 @@ def get_loader_filters(loader: str, folder: str = "mods") -> List[str]:
     elif l_clean in ["fabric", "quilt"]:
         return ["fabric", "quilt"]
     elif l_clean in ["neoforge"]:
-        return ["neoforge"]
+        # NeoForge per la 1.20.1 è ancora compatibile con Forge (neoforged.net/news/theproject) e quasi tutte le sue mod
+        # sono pubblicate solo come Forge: prima risultavano "non compatibili"
+        return ["neoforge", "forge"] if (mc_version or "").strip() == "1.20.1" else ["neoforge"]
     elif l_clean in ["forge"]:
         return ["forge"]
     elif l_clean in ["vanilla"]:
@@ -138,7 +159,14 @@ def _file_is_project(fname: str, name: str, min_len: int = 2) -> bool:
     return re.match(pattern, fname.lower()) is not None
 
 
-def is_project_installed_on_disk(server_dir: str, project_id: str, slug: str, title: str, installed_dict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def is_project_installed_on_disk(
+    server_dir: str,
+    project_id: str,
+    slug: str,
+    title: str,
+    installed_dict: Dict[str, Any],
+    upd_data: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
     """Checks if a project is installed by ID, slug, cached hash match, or disk filename match."""
     # 1. Direct match in ledger
     if project_id in installed_dict:
@@ -147,19 +175,38 @@ def is_project_installed_on_disk(server_dir: str, project_id: str, slug: str, ti
         return installed_dict[slug]
 
     # 2. Check if identified via Modrinth version_files cryptographic hash scan
-    cached_upd = MOD_UPDATES_CACHE.get(server_dir, {}).get("data", {})
-    if project_id and project_id in cached_upd.get("updates_by_project", {}):
-        u = cached_upd["updates_by_project"][project_id]
-        return {
-            "project_id": project_id,
-            "slug": slug,
-            "filename": u.get("current_filename"),
-            "folder": u.get("folder", "mods"),
-            "installed_at": "Rilevato su disco"
-        }
+    if project_id:
+        if upd_data is not None:
+            upd_map = upd_data.get("updates_by_project", {})
+            if project_id in upd_map:
+                u = upd_map[project_id]
+                return {
+                    "project_id": project_id,
+                    "slug": slug,
+                    "filename": u.get("current_filename"),
+                    "folder": u.get("folder", "mods"),
+                    "installed_at": "Rilevato su disco"
+                }
+        else:
+            norm_dir = os.path.normcase(os.path.abspath(server_dir)) if server_dir else ""
+            with _CACHE_LOCK:
+                matching_entries = [
+                    v.get("data", {})
+                    for k, v in MOD_UPDATES_CACHE.items()
+                    if k == server_dir or (isinstance(k, tuple) and len(k) >= 1 and k[0] == norm_dir)
+                ]
+            for cached_upd in matching_entries:
+                if project_id in cached_upd.get("updates_by_project", {}):
+                    u = cached_upd["updates_by_project"][project_id]
+                    return {
+                        "project_id": project_id,
+                        "slug": slug,
+                        "filename": u.get("current_filename"),
+                        "folder": u.get("folder", "mods"),
+                        "installed_at": "Rilevato su disco"
+                    }
 
     # 3. Check if any file in mods/ or plugins/ matches the slug or ID
-    import re
     p_id_norm = (project_id or "").lower()
 
     for sub in ["mods", "plugins"]:
@@ -185,13 +232,63 @@ def is_project_installed_on_disk(server_dir: str, project_id: str, slug: str, ti
     return None
 
 
+def _modrinth_post(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    req = urllib.request.Request("https://api.modrinth.com/v2/" + path, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _version_type(ver: Optional[Dict[str, Any]]) -> str:
+    """"release", "beta" o "alpha" (release se Modrinth non lo dice)."""
+    vt = str((ver or {}).get("version_type") or "release").lower()
+    return vt if vt in ("release", "beta", "alpha") else "release"
+
+
+def _version_has_file(ver: Optional[Dict[str, Any]], sha1: str) -> bool:
+    return any(str((f.get("hashes") or {}).get("sha1", "")).lower() == sha1.lower() for f in (ver or {}).get("files", []))
+
+
+def _latest_versions(hashes: List[str], loaders: List[str], game_versions: List[str]) -> Dict[str, Any]:
+    """Versione da proporre per ogni file: l'ultima stabile. Beta e alpha solo se non c'è una versione stabile adatta
+    o se quella installata è già una versione di prova più recente dell'ultima stabile. Prima si prendeva la più
+    recente qualunque: "Aggiorna tutto" sostituiva mod stabili con versioni alpha."""
+    base = {"hashes": hashes, "algorithm": "sha1", "loaders": loaders, "game_versions": game_versions}
+    latest = _modrinth_post("version_files/update", {**base, "version_types": ["release"]})
+    others = [h for h in hashes if not _version_has_file(latest.get(h), h)]
+    if not others:
+        return latest
+    newest = _modrinth_post("version_files/update", {**base, "hashes": others})
+    doubtful = []
+    for h in others:
+        ver = newest.get(h)
+        if not isinstance(ver, dict):
+            continue
+        if not latest.get(h) or _version_has_file(ver, h):
+            latest[h] = ver
+        elif _version_type(ver) != "release":
+            doubtful.append(h)
+    if doubtful:
+        # C'è una versione di prova più recente della stabile: conta che cosa è installato adesso
+        current = _modrinth_post("version_files", {"hashes": doubtful, "algorithm": "sha1"})
+        for h in doubtful:
+            cur = current.get(h)
+            if (isinstance(cur, dict) and _version_type(cur) != "release"
+                    and str(cur.get("date_published") or "") > str(latest[h].get("date_published") or "")):
+                latest[h] = newest[h]
+    return latest
+
+
 def get_cached_or_check_updates(server_dir: str, loader: str = "forge", mc_version: str = "1.20.1", force: bool = False) -> Dict[str, Any]:
     """Retrieves cached mod updates or triggers a check if expired/forced."""
     if not server_dir or not os.path.isdir(server_dir):
         return {"success": False, "has_updates": False, "updates_count": 0, "updates": [], "updates_by_file": {}, "updates_by_project": {}}
 
     now = time.time()
-    cache_entry = MOD_UPDATES_CACHE.get(server_dir)
+    cache_key = _updates_cache_key(server_dir, loader, mc_version)
+    with _CACHE_LOCK:
+        cache_entry = MOD_UPDATES_CACHE.get(cache_key)
     if not force and cache_entry and (now - cache_entry.get("time", 0) < MOD_UPDATES_CACHE_TTL):
         return cache_entry.get("data", {})
 
@@ -226,11 +323,12 @@ def check_installed_mods_updates(
     from file_manager import format_file_size
 
     now = time.time()
-    cache_entry = MOD_UPDATES_CACHE.get(server_dir)
+    eff_mc_version = (mc_version or "1.20.1").strip()
+    cache_key = _updates_cache_key(server_dir, loader, eff_mc_version)
+    with _CACHE_LOCK:
+        cache_entry = MOD_UPDATES_CACHE.get(cache_key)
     if not force and cache_entry and (now - cache_entry.get("time", 0) < MOD_UPDATES_CACHE_TTL):
         return cache_entry.get("data", {})
-
-    eff_mc_version = (mc_version or "1.20.1").strip()
     updates: List[Dict[str, Any]] = []
     updates_by_file: Dict[str, Any] = {}
     updates_by_project: Dict[str, Any] = {}
@@ -264,89 +362,74 @@ def check_installed_mods_updates(
         if not hash_to_file:
             continue
 
-        req_loaders = get_loader_filters(loader, folder=sub)
+        req_loaders = get_loader_filters(loader, folder=sub, mc_version=eff_mc_version)
         hashes_list = list(hash_to_file.keys())
 
         # Batch in chunks of 80 to prevent oversized requests
         chunk_size = 80
         for i in range(0, len(hashes_list), chunk_size):
             chunk = hashes_list[i:i + chunk_size]
-            payload = {
-                "hashes": chunk,
-                "algorithm": "sha1",
-                "loaders": req_loaders,
-                "game_versions": [eff_mc_version] if eff_mc_version and eff_mc_version.lower() not in ["all", "tutte"] else []
-            }
+            game_versions = [eff_mc_version] if eff_mc_version and eff_mc_version.lower() not in ["all", "tutte"] else []
             try:
-                post_data = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(
-                    "https://api.modrinth.com/v2/version_files/update",
-                    data=post_data,
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Content-Type": "application/json"
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    resp_data = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(resp_data, dict):
-                        for input_h, ver_info in resp_data.items():
-                            if not ver_info or not isinstance(ver_info, dict):
-                                continue
-                            file_info = hash_to_file.get(input_h)
-                            if not file_info:
-                                continue
-                            curr_fname, is_disabled = file_info
+                resp_data = _latest_versions(chunk, req_loaders, game_versions)
+                for input_h, ver_info in resp_data.items():
+                    if not ver_info or not isinstance(ver_info, dict):
+                        continue
+                    file_info = hash_to_file.get(input_h)
+                    if not file_info:
+                        continue
+                    curr_fname, is_disabled = file_info
 
-                            # Find primary jar file
-                            files = ver_info.get("files", [])
-                            primary_file = None
-                            for f in files:
-                                if f.get("primary") and f.get("filename", "").lower().endswith(".jar"):
-                                    primary_file = f
-                                    break
-                            if not primary_file:
-                                for f in files:
-                                    if f.get("filename", "").lower().endswith(".jar"):
-                                        primary_file = f
-                                        break
-                            if not primary_file:
-                                continue
+                    # Find primary jar file
+                    files = ver_info.get("files", [])
+                    primary_file = None
+                    for f in files:
+                        if f.get("primary") and f.get("filename", "").lower().endswith(".jar"):
+                            primary_file = f
+                            break
+                    if not primary_file:
+                        for f in files:
+                            if f.get("filename", "").lower().endswith(".jar"):
+                                primary_file = f
+                                break
+                    if not primary_file:
+                        continue
 
-                            new_sha1 = primary_file.get("hashes", {}).get("sha1", "")
-                            # If hash differs, a newer/compatible version is available
-                            if new_sha1 and new_sha1.lower() != input_h.lower():
-                                new_fname = primary_file.get("filename", "")
-                                if is_disabled and not new_fname.lower().endswith(".disabled"):
-                                    new_fname_final = new_fname + ".disabled"
-                                else:
-                                    new_fname_final = new_fname
+                    new_sha1 = primary_file.get("hashes", {}).get("sha1", "")
+                    # If hash differs, a newer/compatible version is available
+                    if new_sha1 and not _version_has_file(ver_info, input_h):
+                        new_fname = primary_file.get("filename", "")
+                        if is_disabled and not new_fname.lower().endswith(".disabled"):
+                            new_fname_final = new_fname + ".disabled"
+                        else:
+                            new_fname_final = new_fname
 
-                                p_id = ver_info.get("project_id", "")
-                                v_num = ver_info.get("version_number", ver_info.get("name", ""))
-                                v_id = ver_info.get("id", "")
-                                dl_url = primary_file.get("url", "")
-                                new_size = primary_file.get("size", 0)
+                        p_id = ver_info.get("project_id", "")
+                        v_num = ver_info.get("version_number", ver_info.get("name", ""))
+                        v_id = ver_info.get("id", "")
+                        dl_url = primary_file.get("url", "")
+                        new_size = primary_file.get("size", 0)
 
-                                upd_item = {
-                                    "current_filename": curr_fname,
-                                    "new_filename": new_fname_final,
-                                    "folder": sub,
-                                    "project_id": p_id,
-                                    "version_id": v_id,
-                                    "version_number": v_num,
-                                    "version_name": ver_info.get("name", ""),
-                                    "download_url": dl_url,
-                                    "new_sha1": new_sha1,
-                                    "new_size": new_size,
-                                    "new_size_formatted": format_file_size(new_size),
-                                    "date_published": ver_info.get("date_published", ""),
-                                    "is_disabled": is_disabled
-                                }
-                                updates.append(upd_item)
-                                updates_by_file[curr_fname] = upd_item
-                                if p_id:
-                                    updates_by_project[p_id] = upd_item
+                        upd_item = {
+                            "current_filename": curr_fname,
+                            "new_filename": new_fname_final,
+                            "folder": sub,
+                            "project_id": p_id,
+                            "version_id": v_id,
+                            "version_number": v_num,
+                            "version_name": ver_info.get("name", ""),
+                            "version_type": _version_type(ver_info),
+                            "download_url": dl_url,
+                            "new_sha1": new_sha1,
+                            "new_size": new_size,
+                            "new_size_formatted": format_file_size(new_size),
+                            "date_published": ver_info.get("date_published", ""),
+                            "is_disabled": is_disabled
+                        }
+                        updates.append(upd_item)
+                        updates_by_file[curr_fname] = upd_item
+                        if p_id:
+                            updates_by_project[p_id] = upd_item
             except Exception as e:
                 # Senza questo, con Modrinth irraggiungibile il pannello direbbe "tutto aggiornato"
                 check_error = f"Modrinth non raggiungibile: {e}"
@@ -364,10 +447,11 @@ def check_installed_mods_updates(
         res_data["success"] = False
         res_data["error"] = check_error
         return res_data  # non in cache: al prossimo controllo si riprova
-    MOD_UPDATES_CACHE[server_dir] = {
-        "time": now,
-        "data": res_data
-    }
+    with _CACHE_LOCK:
+        MOD_UPDATES_CACHE[cache_key] = {
+            "time": now,
+            "data": res_data
+        }
     return res_data
 
 
@@ -380,15 +464,17 @@ def search_modrinth(
     sort: str = "relevance",
     limit: int = 24,
     offset: int = 0,
-    server_dir: Optional[str] = None
+    server_dir: Optional[str] = None,
+    installed_loader: Optional[str] = None,
+    installed_mc_version: Optional[str] = None
 ) -> Dict[str, Any]:
     """Queries Modrinth API with caching, pagination, sorting and installation detection."""
     cache_key = f"{query}_{loader}_{version}_{category}_{project_type}_{sort}_{limit}_{offset}"
     now = time.time()
     cached_res = None
-    if cache_key in CACHE_STORE:
-        entry = CACHE_STORE[cache_key]
-        if now - entry["time"] < CACHE_TTL:
+    with _CACHE_LOCK:
+        entry = CACHE_STORE.get(cache_key)
+        if entry and (now - entry["time"] < CACHE_TTL):
             cached_res = entry["data"]
 
     if not cached_res:
@@ -398,7 +484,8 @@ def search_modrinth(
         elif project_type and project_type.lower() not in ["all", "tutti"]:
             facets.append([f"project_type:{project_type}"])
         if loader and loader.lower() not in ["all", "tutti"]:
-            facets.append([f"categories:{loader.lower()}"])
+            wanted = get_loader_filters(loader, mc_version=version) if loader.lower() == "neoforge" else [loader.lower()]
+            facets.append([f"categories:{x}" for x in wanted])
         if version and version.lower() not in ["all", "tutte"]:
             facets.append([f"versions:{version.strip()}"])
         if category and category.lower() not in ["all", "tutte"]:
@@ -448,7 +535,8 @@ def search_modrinth(
                     "limit": data.get("limit", limit),
                     "offset": data.get("offset", offset)
                 }
-                CACHE_STORE[cache_key] = {"time": now, "data": cached_res}
+                with _CACHE_LOCK:
+                    CACHE_STORE[cache_key] = {"time": now, "data": cached_res}
         except Exception as e:
             return {"success": False, "error": f"Errore ricerca Modrinth: {e}", "hits": [], "total_hits": 0, "limit": limit, "offset": offset}
 
@@ -456,12 +544,21 @@ def search_modrinth(
     hits_copy = [dict(h) for h in cached_res.get("hits", [])]
     if server_dir and os.path.isdir(server_dir):
         installed = get_installed_projects(server_dir)
-        upd_data = get_cached_or_check_updates(server_dir, loader=loader, mc_version=version, force=False)
+        upd_loader = installed_loader if installed_loader is not None else loader
+        upd_version = installed_mc_version if installed_mc_version is not None else version
+        if (upd_loader and upd_version
+                and upd_loader.strip().lower() not in ("all", "tutti")
+                and upd_version.strip().lower() not in ("all", "tutte")):
+            upd_data = get_cached_or_check_updates(server_dir, loader=upd_loader, mc_version=upd_version, force=False)
+        else:
+            upd_data = {}
         upd_by_proj = upd_data.get("updates_by_project", {})
         upd_by_file = upd_data.get("updates_by_file", {})
 
         for h in hits_copy:
-            match = is_project_installed_on_disk(server_dir, h.get("project_id", ""), h.get("slug", ""), h.get("title", ""), installed)
+            match = is_project_installed_on_disk(
+                server_dir, h.get("project_id", ""), h.get("slug", ""), h.get("title", ""), installed, upd_data=upd_data
+            )
             if match:
                 h["is_installed"] = True
                 h["installed_info"] = match
@@ -472,6 +569,7 @@ def search_modrinth(
                     h["update_available"] = True
                     h["update_info"] = upd
                     h["latest_version"] = upd.get("version_number", h.get("latest_version"))
+                    h["version_type"] = upd.get("version_type", "release")
                 else:
                     h["update_available"] = False
             else:
@@ -518,7 +616,8 @@ def install_modrinth_project(
     has_version = bool(version) and version.lower() not in ["all", "tutte"]
     query_params = {}
     if has_loader:
-        query_params["loaders"] = json.dumps(get_loader_filters(loader, folder=target_subdir))
+        query_params["loaders"] = json.dumps(get_loader_filters(
+            loader, folder=target_subdir, mc_version=version if has_version else ""))
     if has_version:
         query_params["game_versions"] = json.dumps([version.strip()])
 
@@ -544,7 +643,8 @@ def install_modrinth_project(
     chosen_file = None
     chosen_version: Dict[str, Any] = {}
     version_name = ""
-    for v in v_list:
+    # Prima le versioni stabili, dalla più recente; beta e alpha solo se non ce ne sono
+    for v in sorted(v_list, key=lambda x: _version_type(x) != "release"):
         jars = [f for f in v.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
         # Il file principale della versione (come negli aggiornamenti): accanto possono esserci -sources o -api
         chosen_file = next((f for f in jars if f.get("primary")), jars[0] if jars else None)
@@ -578,6 +678,7 @@ def install_modrinth_project(
             "project_id": project_id_or_slug,
             "filename": filename,
             "version": version_name,
+            "version_type": _version_type(chosen_version),
             "folder": target_subdir,
             "size": file_size,
             "size_formatted": format_file_size(file_size),
@@ -586,13 +687,14 @@ def install_modrinth_project(
         installed[project_id_or_slug] = record
         save_installed_projects(server_dir, installed)
 
-        # Clear search cache so updated hits show is_installed = True
-        CACHE_STORE.clear()
+        # Clear search and updates caches so updated hits/mods reflect disk state
+        invalidate_updates_cache(server_dir)
 
         return {
             "success": True,
             "filename": filename,
             "version": version_name,
+            "version_type": _version_type(chosen_version),
             "size": file_size,
             "size_formatted": format_file_size(file_size),
             "dest_folder": f"{target_subdir}/",
@@ -712,8 +814,8 @@ def uninstall_modrinth_project(
         installed.pop(k, None)
     save_installed_projects(server_dir, installed)
 
-    # Invalidate search cache
-    CACHE_STORE.clear()
+    # Invalidate search and updates caches
+    invalidate_updates_cache(server_dir)
 
     if not deleted:
         return {"success": False, "error": f"Nessun file installato trovato sul server per '{project_id_or_slug}'."}
@@ -815,18 +917,22 @@ def update_mod_file(
     if folder not in ["mods", "plugins"]:
         folder = "mods"
 
-    dest_folder = os.path.join(server_dir, folder)
-    os.makedirs(dest_folder, exist_ok=True)
-
+    version_type = ""
+    cache_key = _updates_cache_key(server_dir, loader, mc_version)
     # If download_url or new_filename is missing, check cached updates or fetch
-    if not download_url or not new_filename:
-        cached = MOD_UPDATES_CACHE.get(server_dir, {}).get("data", {})
+    if not download_url or not new_filename or not current_filename:
+        with _CACHE_LOCK:
+            cached = MOD_UPDATES_CACHE.get(cache_key, {}).get("data", {})
         upd = cached.get("updates_by_file", {}).get(current_filename) or (cached.get("updates_by_project", {}).get(project_id) if project_id else None)
         if not upd:
             fresh = check_installed_mods_updates(server_dir, loader=loader, mc_version=mc_version, force=True)
             upd = fresh.get("updates_by_file", {}).get(current_filename) or (fresh.get("updates_by_project", {}).get(project_id) if project_id else None)
 
         if upd:
+            # Dal catalogo arriva solo il progetto: senza il nome del file e la cartella l'aggiornamento falliva sempre
+            current_filename = current_filename or upd.get("current_filename") or ""
+            folder = upd["folder"] if upd.get("folder") in ("mods", "plugins") else folder
+            version_type = upd.get("version_type") or ""
             download_url = download_url or upd.get("download_url")
             new_filename = new_filename or upd.get("new_filename")
             project_id = project_id or upd.get("project_id")
@@ -840,15 +946,19 @@ def update_mod_file(
     if not current_filename or not new_filename or not _modrinth_url_ok(download_url):
         return {"success": False, "error": "Nome del file o indirizzo dell'aggiornamento non valido."}
 
+    dest_folder = os.path.join(server_dir, folder)
+    os.makedirs(dest_folder, exist_ok=True)
     old_file_path = os.path.join(dest_folder, current_filename)
     new_file_path = os.path.join(dest_folder, new_filename)
     # Il file temporaneo non finisce in .jar: se il PC si spegne a metà, Forge non prova a caricarlo come mod
     tmp_file_path = os.path.join(dest_folder, f".tmp_update_{new_filename}.download")
     expected_sha1 = None
-    cached = MOD_UPDATES_CACHE.get(server_dir, {}).get("data", {})
+    with _CACHE_LOCK:
+        cached = MOD_UPDATES_CACHE.get(cache_key, {}).get("data", {})
     upd_known = cached.get("updates_by_file", {}).get(current_filename)
     if upd_known and upd_known.get("download_url") == download_url:
         expected_sha1 = upd_known.get("new_sha1")
+        version_type = upd_known.get("version_type") or version_type
 
     # 1. Download to temporary file
     try:
@@ -906,6 +1016,7 @@ def update_mod_file(
         "project_id": project_id or ledger_key,
         "filename": new_filename,
         "version": version_number or "",
+        "version_type": version_type,
         "folder": folder,
         "size": new_file_size,
         "size_formatted": format_file_size(new_file_size),
@@ -918,23 +1029,29 @@ def update_mod_file(
                 installed.pop(k, None)
     save_installed_projects(server_dir, installed)
 
-    # 5. Invalidate caches
-    CACHE_STORE.clear()
-    if server_dir in MOD_UPDATES_CACHE:
-        c_data = MOD_UPDATES_CACHE[server_dir].get("data", {})
-        c_upd = c_data.get("updates", [])
-        c_data["updates"] = [u for u in c_upd if u.get("current_filename") != current_filename]
-        c_data["updates_count"] = len(c_data["updates"])
-        c_data["has_updates"] = c_data["updates_count"] > 0
-        c_data.get("updates_by_file", {}).pop(current_filename, None)
-        if project_id:
-            c_data.get("updates_by_project", {}).pop(project_id, None)
+    # 5. Invalidate caches (aggiorna la voce corrente e rimuove eventuali altre chiavi dello stesso server)
+    norm_dir = cache_key[0]
+    with _CACHE_LOCK:
+        CACHE_STORE.clear()
+        for k in list(MOD_UPDATES_CACHE.keys()):
+            if k == cache_key:
+                c_data = MOD_UPDATES_CACHE[k].get("data", {})
+                c_upd = c_data.get("updates", [])
+                c_data["updates"] = [u for u in c_upd if u.get("current_filename") != current_filename]
+                c_data["updates_count"] = len(c_data["updates"])
+                c_data["has_updates"] = c_data["updates_count"] > 0
+                c_data.get("updates_by_file", {}).pop(current_filename, None)
+                if project_id:
+                    c_data.get("updates_by_project", {}).pop(project_id, None)
+            elif k == server_dir or (isinstance(k, tuple) and len(k) >= 1 and k[0] == norm_dir):
+                MOD_UPDATES_CACHE.pop(k, None)
 
     return {
         "success": True,
         "old_filename": current_filename,
         "new_filename": new_filename,
         "version": version_number,
+        "version_type": version_type,
         "size_formatted": format_file_size(new_file_size),
         "message": f"Mod aggiornata con successo: '{current_filename}' ➔ '{new_filename}' ({format_file_size(new_file_size)})"
     }
@@ -987,8 +1104,7 @@ def update_all_mods(
             })
 
     # Clear cache so next check is completely fresh
-    if server_dir in MOD_UPDATES_CACHE:
-        del MOD_UPDATES_CACHE[server_dir]
+    invalidate_updates_cache(server_dir)
 
     return {
         "success": True,

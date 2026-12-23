@@ -67,7 +67,7 @@ def query_server_status(host: str = "127.0.0.1", port: int = 25565, timeout: flo
         sock.sendall(pack_packet(0x00, b''))
         
         # 3. Read Status Response
-        _pkt_len = read_varint(sock)
+        read_varint(sock)   # lunghezza del pacchetto
         pkt_id = read_varint(sock)
         if pkt_id != 0x00:
             raise ValueError(f"ID pacchetto non valido: {pkt_id}")
