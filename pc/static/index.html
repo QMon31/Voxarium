@@ -136,7 +136,7 @@
 
       <button class="sidebar-nav-item" id="snav-changelog" onclick="toggleSidebarDrawer(false); openChangelogModal();">
         <span class="snav-icon info-circle-nav-icon">i</span>
-        <span class="snav-label">Info &amp; Versioni (v4.24.2)</span>
+        <span class="snav-label">Info &amp; Versioni (v4.24.3)</span>
       </button>
 
       <button class="sidebar-nav-item" id="snav-settings" onclick="toggleSidebarDrawer(false); openSettingsModal();">
@@ -2758,7 +2758,7 @@
           <div class="modal-info-circle-badge">i</div>
           <div>
             <h3 style="margin: 0; font-size: 1.15rem; color: #f4f4f5;" data-i18n="ui.informazioni_novita_cronologia_versioni">Informazioni, Novità &amp; Cronologia Versioni</h3>
-            <span id="changelog-header-badge" style="font-size: 0.75rem; color: #8db6e8; font-weight: 600;">Release Ufficiale v4.24.2 (Build 123) &bull; Attiva</span>
+            <span id="changelog-header-badge" style="font-size: 0.75rem; color: #8db6e8; font-weight: 600;">Release Ufficiale v4.24.3 (Build 124) &bull; Attiva</span>
           </div>
         </div>
         <div style="display: flex; gap: 8px; align-items: center;">
@@ -2774,7 +2774,7 @@
             <div class="row-center">
               <span style="font-size: 1.1rem;"></span>
               <span style="font-size: 0.92rem; font-weight: 700; color: #f4f4f5;" data-i18n="ui.diagnostica_specifiche_sistema">Diagnostica &amp; Specifiche di Sistema</span>
-              <span id="sys-release-badge" class="badge badge-emerald" style="font-size: 0.7rem;">v4.24.2 (Build 123)</span>
+              <span id="sys-release-badge" class="badge badge-emerald" style="font-size: 0.7rem;">v4.24.3 (Build 124)</span>
               <button class="btn btn-xs btn-secondary" onclick="checkPcUpdate(true)" title="Verifica la disponibilità di una nuova versione del programma PC" data-i18n-title="ui.verifica_disponibilita_nuova_versione_programma" data-i18n="ui.controlla_aggiornamenti_programma">Controlla aggiornamenti programma</button>
             </div>
             <div style="display: flex; gap: 6px;">
@@ -2827,7 +2827,7 @@
         <!-- SEZIONE 1: ULTIME NOVITÀ -->
         <h4 style="margin: 0 0 10px; color: #f4f4f5; font-size: 1rem; display: flex; align-items: center; gap: 8px;">
           <span></span>
-          <span>Novità Ultimo Aggiornamento (PC v4.24.2 - Build 123 &bull; App v4.14.0 - Build 124):</span>
+          <span>Novità Ultimo Aggiornamento (PC v4.24.3 - Build 124 &bull; App v4.14.0 - Build 124):</span>
         </h4>
 
         <!-- SOTTOSEZIONE: PC (Visibile solo su PC o in modalità Tutti) -->
@@ -2837,6 +2837,7 @@
             <span data-i18n="ui.novita_pc_server_pannello_desktop">NOVITÀ PER PC (Server &amp; Pannello Desktop):</span>
           </h5>
           <ul style="margin: 0; padding-left: 20px; font-size: 0.85rem; color: #e7e7e9; display: flex; flex-direction: column; gap: 8px;">
+            <li><b><span data-i18n="notes.correzioni">Correzioni</span> (v4.24.3)</b><span data-i18n="notes.correzioni_pc_4243">: nella sezione File ora compaiono «Modifica», «Estrai» e la data; uno ZIP danneggiato non svuota più i file già presenti; «Crea Nuovo Server» propone un percorso completo e non mette più il server nella cartella del programma; cambiando la cartella del server la porta di quello vecchio non finisce più nel nuovo; un salvataggio non riuscito viene segnalato e, se stavi cambiando server, resta quello di prima; le lettere accentate di server.properties non si perdono più; «Forza Arresto» annulla il conto alla rovescia del riavvio dopo un crash e /stop dal gioco non risulta più un crash; dopo un crash si possono avviare backup e ripristino; la RAM usata si legge anche con Java 24 e 25; riconosciuti NeoForge 1.20.1 e Fabric 26.x; la porta Minecraft risulta chiusa se il router la rifiuta.</span></li>
             <li><b><span data-i18n="notes.correzioni">Correzioni</span> (v4.24.2)</b><span data-i18n="notes.correzioni_pc_4242">: un ripristino che non riesce rimette il mondo com'era e, con il disco pieno, dice di liberare spazio; un solo file con un nome non valido non fa più fallire il backup; le impostazioni non scritte sul disco non risultano più salvate; un'emoji spezzata non blocca più il pannello; le modifiche si rifiutano se nel frattempo è cambiato il server attivo; se un file è bloccato, l'installazione silenziosa finisce e rimette la versione di prima; «Arresta» e percorso del server interi sui telefoni stretti.</span></li>
             <li><b><span data-i18n="notes.novita">Novità</span> (v4.14.0)</b><span data-i18n="notes.novita_app_4140">: tre profili batteria per gli avvisi (Smart, Eco e 24/7): con Smart l'app resta in ascolto solo quando il server è acceso; impostazioni dell'app in una sezione propria, dalla rotella in alto; un avviso toccato apre la sezione giusta; «Ripristino completato» compare solo se il PC lo conferma; gli avvisi ripartono da soli dopo l'aggiornamento dell'app; widget più affidabile; segnala se il PC non riesce a salvare le impostazioni.</span></li>
             <li><b><span data-i18n="notes.correzioni">Correzioni</span> (v4.24.1)</b><span data-i18n="notes.correzioni_pc_4241">: nello Store una mod aggiuntiva non viene più presa per la mod di base (con Sodium Extra, Sodium risultava installata, «Disinstalla» cancellava Sodium Extra e l'avviso della mod mancante non arrivava); un backup non salva più a metà un file che smette di leggersi, lo segnala nella console e il ripristino non lo rimette; cambiando server dopo un crash, il riavvio automatico non accende più il server appena scelto.</span></li>
