@@ -977,7 +977,7 @@ class AutostartTest(unittest.TestCase):
     """Avvio automatico solo dalla voce del registro: i collegamenti in Esecuzione automatica (vecchio nome e Voxarium)
     vanno tolti, altrimenti con l'avvio spento dal pannello il programma partiva lo stesso."""
 
-    def _run(self, enable):
+    def _run(self, enable, exe=True):
         import ast
         import types
         with open(os.path.join(ROOT, "app.py"), encoding="utf-8") as fh:
@@ -1003,11 +1003,13 @@ class AutostartTest(unittest.TestCase):
         os.makedirs(startup)
         for f in ("Controllo Server Minecraft.lnk", "Voxarium.lnk", "Altro programma.lnk"):
             open(os.path.join(startup, f), "w").close()
+        if exe:
+            open(os.path.join(appdata, "Controllo Server Minecraft.exe"), "w").close()
         real_winreg, real_appdata = sys.modules.get("winreg"), os.environ.get("APPDATA")
         sys.modules["winreg"] = fake
         os.environ["APPDATA"] = appdata
         try:
-            ns = {"os": os, "sys": types.SimpleNamespace(platform="win32"), "__file__": os.path.join(ROOT, "app.py")}
+            ns = {"os": os, "sys": types.SimpleNamespace(platform="win32"), "__file__": os.path.join(appdata, "app.py")}
             exec(compile(ast.Module(body=nodes, type_ignores=[]), "app.py", "exec"), ns)
             ok = ns["set_windows_autostart"](enable)
             return ok, reg, sorted(os.listdir(startup))
@@ -1030,6 +1032,12 @@ class AutostartTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("ControlloServerMinecraft", reg)
         self.assertEqual(left, ["Altro programma.lnk"])
+
+    def test_enable_without_the_program_reports_failure(self):
+        """Senza l'eseguibile si registrava un .bat inesistente e l'avvio automatico risultava acceso."""
+        ok, reg, _left = self._run(True, exe=False)
+        self.assertFalse(ok)
+        self.assertEqual(reg, {})
 
     def test_installer_no_longer_creates_startup_shortcut(self):
         with open(os.path.join(ROOT, "Installer.cs"), encoding="utf-8") as fh:
@@ -2041,7 +2049,9 @@ class CodeAuditFixesTest(unittest.TestCase):
         import app as app_mod
         from routes import instances as instances_routes
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch("routes.instances.verify_admin_access"):
+            # La porta riservata è quella del pannello: fissata qui, non letta dal config.json di chi esegue i test
+            with mock.patch("routes.instances.verify_admin_access"), \
+                    mock.patch.dict(app_mod.manager.config, {"web_port": 8080}):
                 with self.assertRaises(HTTPException) as ctx_port:
                     instances_routes.api_add_instance(app_mod.AddInstanceRequest(
                         name="Test8080", server_dir=td, server_port=8080, server_type="vanilla", mc_version="1.20.4"
@@ -2204,7 +2214,7 @@ class CodeAuditFixesTest(unittest.TestCase):
             props_path = os.path.join(td, "server.properties")
             with open(props_path, "w", encoding="utf-8") as f:
                 f.write("server-port=25565\nmotd=Test\n")
-            cfg = {**app_mod.manager.config, "server_dir": td, "server_port": 25565}
+            cfg = {**app_mod.manager.config, "server_dir": td, "server_port": 25565, "web_port": 8080}
             with mock.patch("routes.properties_metrics.verify_admin_access"), \
                     mock.patch.object(app_mod.manager, "config", cfg), \
                     mock.patch.object(app_mod.manager, "save_config"), \

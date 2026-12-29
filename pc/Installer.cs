@@ -763,7 +763,7 @@ namespace MinecraftControlCenterInstaller
             pnlRemoteConfig.Controls.Add(btnTestRemote);
 
             lblTestResult = new Label();
-            lblTestResult.Text = "Lascia 'auto' per connetterti automaticamente all'avvio (scansione LAN & Cloud).";
+            lblTestResult.Text = "Lascia 'auto' per cercare il PC Host nella rete di casa. La prima volta serve la stessa rete.";
             lblTestResult.ForeColor = Color.FromArgb(100, 116, 139);
             lblTestResult.Location = new Point(12, 54);
             lblTestResult.Size = new Size(510, 25);
@@ -1466,11 +1466,6 @@ namespace MinecraftControlCenterInstaller
             return dirs.ToArray();
         }
 
-        /// <summary>
-        /// Chiude SOLO i processi di questo programma prima di sostituire i file: la finestra del programma
-        /// (per nome esatto) e i processi avviati dalla cartella di installazione (Python incluso, vecchio cloudflared),
-        /// più un eventuale Python di sistema che esegue l'app.py installato. Nessun altro processo viene toccato.
-        /// </summary>
         /// <summary>Valore di una chiave di launcher_config.json (stesso formato letto dal Launcher), "" se manca.</summary>
         private static string ReadConfigString(string json, string key)
         {
@@ -1478,6 +1473,11 @@ namespace MinecraftControlCenterInstaller
             return m.Success ? m.Groups[1].Value.Trim() : "";
         }
 
+        /// <summary>
+        /// Chiude SOLO i processi di questo programma prima di sostituire i file: la finestra del programma
+        /// (per nome esatto) e i processi avviati dalla cartella di installazione (Python incluso, vecchio cloudflared),
+        /// più un eventuale Python di sistema che esegue l'app.py installato. Nessun altro processo viene toccato.
+        /// </summary>
         public static void AutoCloseRunningApp()
         {
             try
@@ -1897,7 +1897,6 @@ namespace MinecraftControlCenterInstaller
                         if (moved) replaced.Add(new string[] { fullPath, oldTemp });
                         notUpdated.Add(entry.FullName);
                     }
-                    count++;
                 }
                 report(70, "Configurazione parametri di avvio...");
             }
@@ -1944,7 +1943,6 @@ namespace MinecraftControlCenterInstaller
             }
         }
 
-        // Nome visibile fino alla v4.10.0: cartelle, .exe e chiavi di registro lo mantengono per l'aggiornamento automatico
         // File lasciati da versioni precedenti e non più usati: tunnel Cloudflare/ngrok/playit (tolti),
         // copie vecchie del pannello fuori da static\, script di sviluppo e log di vecchie prove.
         // Mai qui: config.json, instances.json, launcher_config.json, certs\, python\, static\.
@@ -2074,6 +2072,7 @@ namespace MinecraftControlCenterInstaller
             catch { }
         }
 
+        // Nome visibile fino alla v4.10.0: cartelle, .exe e chiavi di registro lo mantengono per l'aggiornamento automatico
         const string LegacyName = "Controllo Server Minecraft";
 
         /// <summary>onlyExisting (aggiornamento): rinnova il collegamento solo sui Desktop dove c'è già, col nome nuovo o vecchio.</summary>

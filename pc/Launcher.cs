@@ -337,7 +337,9 @@ namespace MinecraftControlCenter
             {
                 if (lblLoading != null)
                 {
-                    lblLoading.Text = "Inizializzazione WebView2 non riuscita:\n" + ex.Message + "\n\nApertura nel browser di sistema in corso...";
+                    // Con l'indirizzo "auto" non c'è ancora niente da aprire nel browser
+                    lblLoading.Text = LauncherText.T("err.webview", ex.Message) +
+                                      (IsAutoUrl(targetUrl) ? "" : "\r\n\r\n" + LauncherText.T("err.webview_browser"));
                 }
                 try { if (!IsAutoUrl(targetUrl)) Process.Start(targetUrl); } catch { }
             }
@@ -821,6 +823,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "Il pannello si è chiuso all'avvio (codice {0})." },
                 { "err.port_busy", "La porta {0} è già usata da un altro programma, quindi il pannello non può partire.\r\nChiudi quel programma e riprova." },
                 { "err.timeout", "Il pannello non ha risposto sulla porta {0} entro 45 secondi." },
+                { "err.webview", "Impossibile avviare WebView2, che mostra il pannello:\r\n{0}" },
+                { "err.webview_browser", "Apertura del pannello nel browser..." },
                 { "pick.run_bat_title", "Seleziona il file di avvio del server (run.bat)" },
                 { "pick.folder_title", "Seleziona la cartella del server Minecraft (entra nella cartella e scegli run.bat o un file qualsiasi)" },
                 { "pick.start_files", "File di avvio" },
@@ -893,6 +897,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "The panel closed while starting (code {0})." },
                 { "err.port_busy", "Port {0} is already used by another program, so the panel cannot start.\r\nClose that program and try again." },
                 { "err.timeout", "The panel did not respond on port {0} within 45 seconds." },
+                { "err.webview", "Could not start WebView2, which shows the panel:\r\n{0}" },
+                { "err.webview_browser", "Opening the panel in the browser..." },
                 { "pick.run_bat_title", "Select the server start file (run.bat)" },
                 { "pick.folder_title", "Select the Minecraft server folder (open the folder and pick run.bat or any file)" },
                 { "pick.start_files", "Start files" },
@@ -965,6 +971,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "El panel se cerró al iniciarse (código {0})." },
                 { "err.port_busy", "El puerto {0} ya lo usa otro programa, por lo que el panel no puede iniciarse.\r\nCierra ese programa y vuelve a intentarlo." },
                 { "err.timeout", "El panel no respondió en el puerto {0} en 45 segundos." },
+                { "err.webview", "No se pudo iniciar WebView2, que muestra el panel:\r\n{0}" },
+                { "err.webview_browser", "Abriendo el panel en el navegador..." },
                 { "pick.run_bat_title", "Selecciona el archivo de inicio del servidor (run.bat)" },
                 { "pick.folder_title", "Selecciona la carpeta del servidor de Minecraft (entra en la carpeta y elige run.bat o cualquier archivo)" },
                 { "pick.start_files", "Archivos de inicio" },
@@ -1037,6 +1045,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "Le panneau s'est fermé au démarrage (code {0})." },
                 { "err.port_busy", "Le port {0} est déjà utilisé par un autre programme, le panneau ne peut donc pas démarrer.\r\nFermez ce programme et réessayez." },
                 { "err.timeout", "Le panneau n'a pas répondu sur le port {0} en 45 secondes." },
+                { "err.webview", "Impossible de démarrer WebView2, qui affiche le panneau :\r\n{0}" },
+                { "err.webview_browser", "Ouverture du panneau dans le navigateur..." },
                 { "pick.run_bat_title", "Sélectionnez le fichier de démarrage du serveur (run.bat)" },
                 { "pick.folder_title", "Sélectionnez le dossier du serveur Minecraft (ouvrez-le et choisissez run.bat ou n'importe quel fichier)" },
                 { "pick.start_files", "Fichiers de démarrage" },
@@ -1109,6 +1119,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "Das Panel wurde beim Start beendet (Code {0})." },
                 { "err.port_busy", "Port {0} wird bereits von einem anderen Programm verwendet, daher kann das Panel nicht starten.\r\nSchließe dieses Programm und versuche es erneut." },
                 { "err.timeout", "Das Panel hat auf Port {0} nicht innerhalb von 45 Sekunden geantwortet." },
+                { "err.webview", "WebView2, das das Panel anzeigt, konnte nicht gestartet werden:\r\n{0}" },
+                { "err.webview_browser", "Das Panel wird im Browser geöffnet..." },
                 { "pick.run_bat_title", "Startdatei des Servers auswählen (run.bat)" },
                 { "pick.folder_title", "Ordner des Minecraft-Servers auswählen (Ordner öffnen und run.bat oder eine beliebige Datei wählen)" },
                 { "pick.start_files", "Startdateien" },
@@ -1181,6 +1193,8 @@ namespace MinecraftControlCenter
                 { "err.closed", "O painel fechou ao iniciar (código {0})." },
                 { "err.port_busy", "A porta {0} já está em uso por outro programa, por isso o painel não pode iniciar.\r\nFeche esse programa e tente novamente." },
                 { "err.timeout", "O painel não respondeu na porta {0} em 45 segundos." },
+                { "err.webview", "Não foi possível iniciar o WebView2, que mostra o painel:\r\n{0}" },
+                { "err.webview_browser", "Abrindo o painel no navegador..." },
                 { "pick.run_bat_title", "Selecione o arquivo de início do servidor (run.bat)" },
                 { "pick.folder_title", "Selecione a pasta do servidor Minecraft (abra a pasta e escolha run.bat ou qualquer arquivo)" },
                 { "pick.start_files", "Arquivos de início" },

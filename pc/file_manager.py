@@ -1,10 +1,13 @@
 import os
 import shutil
+import threading
 import zipfile
 from typing import Dict, Any, Optional
 from datetime import datetime
 
-from platform_utils import encode_like, read_text_keep_encoding, write_bytes_atomic
+from platform_utils import UNZIP_STAGING_DIR, encode_like, make_writable, read_text_keep_encoding, remove_tree, write_bytes_atomic
+
+_UNZIP_LOCK = threading.Lock()   # la cartella provvisoria ha un nome fisso: un'estrazione alla volta
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -193,9 +196,14 @@ def delete_item(base_dir: str, rel_path: str) -> Dict[str, Any]:
 
     try:
         if os.path.isdir(target_path):
-            shutil.rmtree(target_path)
+            # File in sola lettura (es. cartella .git): prima la cancellazione si fermava a metà
+            remove_tree(target_path)
         else:
-            os.remove(target_path)
+            try:
+                os.remove(target_path)
+            except PermissionError:
+                make_writable(target_path)
+                os.remove(target_path)
         return {"success": True, "message": "Elemento eliminato con successo!"}
     except Exception as e:
         return {"success": False, "error": f"Errore eliminazione: {e}"}
@@ -224,6 +232,19 @@ def rename_item(base_dir: str, old_rel_path: str, new_name: str) -> Dict[str, An
         return {"success": False, "error": f"Errore rinomina: {e}"}
 
 
+def _move_over(src: str, dst: str) -> None:
+    """Mette src al posto di dst. Se lo scambio non riesce (dst aperto da Minecraft, sottocartella su un altro disco)
+    si copia il contenuto: i dati sono già estratti e controllati."""
+    if os.path.islink(dst):
+        dst = os.path.realpath(dst)   # si aggiorna il file collegato, non il collegamento
+    if os.name != "nt" and os.path.isfile(dst):
+        shutil.copymode(dst, src)     # uno script sostituito resta eseguibile
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
 def unzip_archive(base_dir: str, rel_path: str) -> Dict[str, Any]:
     zip_path = resolve_safe_path(base_dir, rel_path)
     if not zip_path or not os.path.isfile(zip_path) or not zip_path.lower().endswith(".zip"):
@@ -231,17 +252,40 @@ def unzip_archive(base_dir: str, rel_path: str) -> Dict[str, Any]:
 
     dest_dir = os.path.dirname(zip_path)
     norm_base = os.path.abspath(base_dir)
+    # Si estrae in una cartella provvisoria e si sostituiscono i file solo a estrazione riuscita: prima uno ZIP
+    # danneggiato o il disco pieno lasciavano vuoti o a metà i file che c'erano già
+    staging = os.path.join(dest_dir, UNZIP_STAGING_DIR)
+    if os.name == "nt" and not staging.startswith("\\\\"):
+        staging = "\\\\?\\" + staging   # la cartella in più non deve far superare i 260 caratteri di Windows
+    with _UNZIP_LOCK:
+        return _unzip_through(staging, zip_path, dest_dir, norm_base)
 
+
+def _unzip_through(staging: str, zip_path: str, dest_dir: str, norm_base: str) -> Dict[str, Any]:
     try:
         extracted_count = 0
+        if os.path.isdir(staging):
+            remove_tree(staging)   # rimasta da un'estrazione interrotta (PC spento, programma chiuso)
+        os.mkdir(staging)
         with zipfile.ZipFile(zip_path, "r") as z:
             for member in z.infolist():
                 # Prevent ZipSlip vulnerability
                 target = os.path.abspath(os.path.join(dest_dir, member.filename))
                 if os.path.commonpath([norm_base, target]) != norm_base:
                     continue
-                z.extract(member, dest_dir)
+                z.extract(member, staging)
                 extracted_count += 1
+        for root, dirs, files in os.walk(staging):
+            dest_root = os.path.normpath(os.path.join(dest_dir, os.path.relpath(root, staging)))
+            for d in dirs:
+                os.makedirs(os.path.join(dest_root, d), exist_ok=True)
+            for f in files:
+                _move_over(os.path.join(root, f), os.path.join(dest_root, f))
         return {"success": True, "message": f"Archivio ZIP estratto con successo ({extracted_count} elementi estratti)!"}
     except Exception as e:
         return {"success": False, "error": f"Errore estrazione ZIP: {e}"}
+    finally:
+        try:
+            remove_tree(staging)
+        except OSError:
+            pass

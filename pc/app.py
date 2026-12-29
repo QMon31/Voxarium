@@ -494,19 +494,23 @@ class CreateItemRequest(BaseModel):
     subpath: Optional[str] = None
     name: Optional[str] = None
     is_dir: bool = False
+    instance_id: Optional[str] = None   # server attivo quando è stato letto l'elenco dei file (vale anche qui sotto)
 
 class DeleteItemRequest(BaseModel):
     path: Optional[str] = None
     subpath: Optional[str] = None
+    instance_id: Optional[str] = None
 
 class RenameItemRequest(BaseModel):
     path: Optional[str] = None
     subpath: Optional[str] = None
     new_name: str
+    instance_id: Optional[str] = None
 
 class UnzipItemRequest(BaseModel):
     path: Optional[str] = None
     subpath: Optional[str] = None
+    instance_id: Optional[str] = None
 
 class InstallStoreRequest(BaseModel):
     project_id: str
@@ -1666,6 +1670,9 @@ def _pc_update_blocker() -> Optional[str]:
         return "Spegni il server Minecraft prima di aggiornare il programma."
     if backup_mgr.is_running:
         return "Attendi la fine del backup o del ripristino in corso."
+    if forge_installer.get_status()["in_progress"]:
+        # L'installer chiude il programma: la creazione del server si fermava a metà, senza nessun messaggio
+        return "Attendi la fine dell'installazione del server in corso."
     return None
 
 pc_updater.install_blocker = _pc_update_blocker
@@ -1792,6 +1799,11 @@ def update_config(req: ConfigUpdateRequest, request: Request):
             update_data.pop("push_topic", None)
         # La porta si scrive in server.properties (è quella che usa Minecraft): prima cambiava solo config.json
         new_port = update_data.pop("server_port", None)
+        dir_changed = bool(new_dir and new_dir != old_dir)
+        if dir_changed and new_port is not None and os.path.isdir(old_dir) and int(new_port) == manager.get_server_port():
+            # È la porta del server di prima, rimasta nella finestra delle Impostazioni: prima si scriveva in
+            # server.properties del server appena scelto, che così cambiava indirizzo
+            new_port = None
         port_error = minecraft_port_error(new_port) if new_port is not None else None
         if port_error:
             raise HTTPException(status_code=400, detail=port_error)
@@ -1800,20 +1812,33 @@ def update_config(req: ConfigUpdateRequest, request: Request):
         pin_changed = "admin_pin" in update_data and update_data["admin_pin"] != str(current.get("admin_pin", "1234")).strip()
         # Solo dopo tutti i controlli: prima un PIN o una porta non validi facevano rifiutare il salvataggio, ma
         # backup e ripristino lavoravano già sulla cartella nuova mentre il resto del programma restava sulla vecchia
+        before = {k: current.get(k) for k in ("server_dir", "server_run_bat", "server_command", "server_port")}
+        backup_dir_before = backup_mgr.server_dir
         if new_dir is not None:
             backup_mgr.server_dir = os.path.abspath(new_dir) if new_dir else ""
         for k, v in update_data.items():
             current[k] = v
         saved = manager.save_config(current)
-        if new_dir and new_dir != old_dir:
-            _sync_active_instance_with_config()
         if pin_changed:
             valid_auth_tokens.revoke_all_except(request.headers.get("X-Admin-Token"))
         _close_revoked_websockets()   # PIN cambiato o "Richiedi PIN" riacceso: fuori chi non ha un accesso valido
         if pin_changed:
             with _download_tickets_lock:
                 _download_tickets.clear()
-        if not (new_dir and new_dir != old_dir):
+        if dir_changed:
+            if not _sync_active_instance_with_config(keep_command="server_command" in update_data):
+                # Elenco dei server non scritto: si torna al server di prima. Altrimenti il secondo "Salva" non vedeva
+                # più un cambio di cartella e metteva il run.bat del server nuovo nella voce di quello vecchio
+                saved = False
+                for k, v in before.items():
+                    if v is None:
+                        current.pop(k, None)
+                    else:
+                        current[k] = v
+                backup_mgr.server_dir = backup_dir_before
+                manager.save_config()
+                new_port = None
+        else:
             # Stesso server: file e comando di avvio anche nel server attivo dell'elenco. Prima cambiava solo
             # config.json e, passando a un altro server e tornando, tornava quello vecchio
             for key in ("server_run_bat", "server_command"):
@@ -1884,10 +1909,13 @@ def set_windows_autostart(enable: bool) -> bool:
         import winreg
         app_dir = os.path.dirname(os.path.abspath(__file__))
         exe_path = os.path.join(app_dir, "Controllo Server Minecraft.exe")
+        if enable and not os.path.exists(exe_path):
+            # Prima si registrava un .bat che non esiste più: l'avvio automatico risultava attivo e non partiva niente
+            print(f"Avvio automatico non attivato: manca {exe_path}")
+            return False
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enable:
-                cmd = f'"{exe_path}"' if os.path.exists(exe_path) else f'"{os.path.join(app_dir, "Avvia_Pannello_Minecraft.bat")}"'
-                winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, cmd)
+                winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, f'"{exe_path}"')
             else:
                 try:
                     winreg.DeleteValue(key, APP_RUN_NAME)
@@ -2204,7 +2232,6 @@ def api_get_system_about(request: Request):
         "version": PC_VERSION,
         "build": PC_BUILD,
         "release_channel": "Stabile (Ufficiale)",
-        "release_date": "Ottobre 2026",
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python_version": sys.version.split()[0],
         "java_version": java_ver,
@@ -2612,12 +2639,14 @@ def _sync_config_with_active_instance():
         backup_mgr.server_dir = manager.config.get("server_dir", "")
 
 
-def _sync_active_instance_with_config():
+def _sync_active_instance_with_config(keep_command: bool = False) -> bool:
     """Cartella del server cambiata dalle Impostazioni: diventa anche il server attivo dell'elenco dei server. Prima
-    restava attivo quello vecchio, con tipo e versione usati dallo Store (mod del tipo sbagliato) e per scegliere Java."""
+    restava attivo quello vecchio, con tipo e versione usati dallo Store (mod del tipo sbagliato) e per scegliere Java.
+    keep_command: vale il comando di avvio già in config.json (mandato insieme alla cartella). False se config.json o
+    instances.json non si riescono a scrivere."""
     s_dir = (manager.config.get("server_dir") or "").strip()
     if not s_dir:
-        return
+        return True
     wanted = os.path.normcase(os.path.abspath(s_dir))
 
     def _find(instances):
@@ -2637,31 +2666,40 @@ def _sync_active_instance_with_config():
         if target is None:
             det = instance_manager.detect_server_details(s_dir)
             det = det if det.get("success") else {}
-            instance_manager.add_instance(
+            res = instance_manager.add_instance(
                 name=det.get("suggested_name") or os.path.basename(os.path.normpath(s_dir)) or "Server",
                 server_dir=s_dir,
                 server_run_bat=cfg_bat if _inside(cfg_bat) else (det.get("server_run_bat") or ""),
-                server_command=det.get("server_command") or manager.config.get("server_command") or "",
-                server_port=manager.get_server_port(),
+                server_command=det.get("server_command") or "",
+                server_port=det.get("server_port") or manager.get_server_port(),
                 server_type=det.get("server_type") or "",
                 mc_version=det.get("mc_version") or "",
             )
             instances = instance_manager.load_instances_data()
             target = _find(instances)
             if target is None:
-                return
+                return res.get("error") != platform_utils.CONFIG_NOT_SAVED_MSG
         # Il file di avvio scritto nelle Impostazioni vale se è nella cartella nuova; altrimenti (era quello del
         # server vecchio) si usa quello del server attivato
         if _inside(cfg_bat):
             target["server_run_bat"] = cfg_bat
         elif target.get("server_run_bat"):
             manager.config["server_run_bat"] = target["server_run_bat"]
-            manager.save_config()
+        # Anche comando di avvio e porta: prima restavano quelli del server vecchio (senza run.bat partiva il suo .jar)
+        if keep_command:
+            target["server_command"] = manager.config.get("server_command") or ""
+        else:
+            manager.config["server_command"] = target.get("server_command") or ""
+        if target.get("server_port"):
+            manager.config["server_port"] = target["server_port"]
+        if not manager.save_config():
+            return False
         for inst in instances:
             inst["is_active"] = inst is target
-        instance_manager.save_instances_data(instances)
+        return instance_manager.save_instances_data(instances)
     except Exception as e:
         print(f"[Istanze] Server attivo non aggiornato dopo il cambio di cartella: {e}")
+        return True
 
 
 def get_mods_dir() -> str:

@@ -3,15 +3,15 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi.responses import FileResponse
 import file_manager
-import instance_manager
 import os
+from typing import Optional
 from fastapi import APIRouter
 
 from app import (
     CreateItemRequest, DeleteItemRequest, RenameItemRequest, SaveFileRequest, UnzipItemRequest, backup_mgr, get_server_dir_path, manager,
     request_minecraft_port_sync, save_upload, verify_admin_access,
 )
-from routes.properties_metrics import _validate_raw_server_port
+from routes.properties_metrics import _refuse_if_server_switched, _validate_raw_server_port
 
 router = APIRouter()
 
@@ -45,9 +45,7 @@ def api_files_save(req: SaveFileRequest, request: Request):
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     # Server cambiato mentre l'editor era aperto: il file finiva nella cartella dell'altro server
-    wanted = getattr(req, "instance_id", None)
-    if wanted and wanted != instance_manager.get_active_instance().get("id"):
-        raise HTTPException(status_code=409, detail="Il server attivo è cambiato: ricarica la pagina prima di salvare.")
+    _refuse_if_server_switched(req.instance_id)
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     # server.properties principale del server: stessi controlli della porta delle schede Proprietà e File di
@@ -70,6 +68,7 @@ def api_files_create(req: CreateItemRequest, request: Request):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    _refuse_if_server_switched(req.instance_id)
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     if req.name:
@@ -84,6 +83,7 @@ def api_files_delete(req: DeleteItemRequest, request: Request):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    _refuse_if_server_switched(req.instance_id)
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     res = file_manager.delete_item(server_dir, target_rel)
@@ -96,6 +96,7 @@ def api_files_rename(req: RenameItemRequest, request: Request):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    _refuse_if_server_switched(req.instance_id)
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     res = file_manager.rename_item(server_dir, target_rel, req.new_name)
@@ -108,6 +109,7 @@ def api_files_unzip(req: UnzipItemRequest, request: Request):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    _refuse_if_server_switched(req.instance_id)
     server_dir = get_server_dir_path()
     target_rel = req.path or req.subpath or ""
     res = file_manager.unzip_archive(server_dir, target_rel)
@@ -127,10 +129,12 @@ def api_files_download(path: str = "", subpath: str = "", request: Request = Non
     return FileResponse(target_path, filename=filename)
 
 @router.post("/api/files/upload")
-async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = ""):
+async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = "",
+                           instance_id: Optional[str] = None):
     verify_admin_access(request)
     if backup_mgr.is_running:
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
+    _refuse_if_server_switched(instance_id)
     server_dir = get_server_dir_path()
     target_rel = path or subpath or ""
     target_dir = file_manager.resolve_safe_path(server_dir, target_rel)

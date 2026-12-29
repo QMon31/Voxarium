@@ -5,12 +5,14 @@ Su Windows tutto resta come prima.
 Qui ci sono anche i salvataggi sicuri dei file (write_text_atomic / write_json_atomic): mai un file scritto a metà.
 """
 
+import ctypes
 import json
 import os
 import re
 import shlex
 import shutil
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -51,6 +53,9 @@ def read_script_text(path: str):
     enc = script_encoding(data)
     return data.decode(enc, errors="surrogateescape"), enc
 
+
+# Cartella provvisoria degli ZIP estratti dal pannello (file_manager), mai nel backup
+UNZIP_STAGING_DIR = ".voxarium_unzip"
 
 CONFIG_NOT_SAVED_MSG = ("Impostazioni non scritte sul disco: valgono solo fino alla chiusura del programma. Libera spazio "
                         "sul disco e salva di nuovo.")
@@ -149,6 +154,36 @@ def write_json_atomic(path: str, data: Any, indent: int = 2, keep_backup: bool =
         except (OSError, ValueError, UnicodeDecodeError):
             pass
     write_text_atomic(path, text)
+
+
+FILE_ATTRIBUTE_NORMAL = 0x80
+
+
+def make_writable(path: str):
+    """Ensures destination file is writable and not blocked by Hidden/System/ReadOnly attributes."""
+    if os.path.exists(path):
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            if os.name == "nt":
+                attrs = ctypes.windll.kernel32.GetFileAttributesW(path)
+                ctypes.windll.kernel32.SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL)
+                return attrs
+        except Exception:
+            pass
+    return None
+
+
+def remove_tree(path: str):
+    """Cancella una cartella anche con file in sola lettura (Windows)."""
+    def _retry(fn, p, *_):
+        if fn not in (os.unlink, os.remove, os.rmdir):
+            raise   # es. path è un collegamento: rmtree lo rifiuta (os.path.islink) e non c'è niente da ripetere
+        make_writable(p)
+        fn(p)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_retry)
+    else:
+        shutil.rmtree(path, onerror=_retry)
 
 
 def download_file(url: str, dest: str, user_agent: str, timeout: int = 40, hashes: Optional[dict] = None,

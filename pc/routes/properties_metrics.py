@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
 import instance_manager
-from platform_utils import CONFIG_NOT_SAVED_MSG, write_text_atomic
+from platform_utils import CONFIG_NOT_SAVED_MSG, encode_like, read_text_keep_encoding, write_bytes_atomic
 
 from app import (
     CloudSyncRequest, PropertiesUpdateRequest, backup_mgr, is_safe_server_path, manager,
@@ -32,6 +32,16 @@ def _refuse_if_server_switched(instance_id: Optional[str]):
     dispositivo, si salvavano le proprietà di un server sull'altro. Pannelli e app vecchi non mandano instance_id."""
     if instance_id and instance_id != instance_manager.get_active_instance().get("id"):
         raise HTTPException(status_code=409, detail=SERVER_SWITCHED_MSG)
+
+
+def _read_props_text(path: str) -> str:
+    """Testo di server.properties nella codifica del file: prima, letto sempre come UTF-8, un file salvato con quella di
+    Windows perdeva le lettere accentate."""
+    try:
+        return read_text_keep_encoding(path)[0]
+    except ValueError:   # non è testo: si mostra quello che si riesce a leggere
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
 
 
 def _validate_raw_server_port(raw_text: str):
@@ -62,8 +72,7 @@ def api_get_server_properties(request: Request):
     raw_text = ""
     if props_path and os.path.isfile(props_path):
         try:
-            with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                raw_text = f.read()
+            raw_text = _read_props_text(props_path)
         except Exception:
             pass
 
@@ -121,9 +130,7 @@ def api_restore_server_properties_backup(request: Request, req: Optional[Instanc
         import shutil
         shutil.copy2(bak_path, props_path)
         manager.add_log("[Pannello] File server.properties ripristinato con successo dal backup (.bak).")
-        raw_text = ""
-        with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-            raw_text = f.read()
+        raw_text = _read_props_text(props_path)
         props = manager.get_server_properties()
         manager.remember_server_port(manager.get_server_port())
         request_minecraft_port_sync()
@@ -155,11 +162,10 @@ def api_save_server_properties(req: PropertiesSaveRequest, request: Request):
     current_rcon_pw = ""
     if os.path.isfile(props_path):
         try:
-            with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.strip().startswith("rcon.password="):
-                        current_rcon_pw = line.strip().split("=", 1)[1]
-                        break
+            for line in _read_props_text(props_path).split("\n"):
+                if line.strip().startswith("rcon.password="):
+                    current_rcon_pw = line.strip().split("=", 1)[1]
+                    break
         except Exception:
             pass
 
@@ -176,7 +182,7 @@ def api_save_server_properties(req: PropertiesSaveRequest, request: Request):
             if os.path.isfile(props_path):
                 import shutil
                 shutil.copy2(props_path, props_path + ".bak")
-            write_text_atomic(props_path, write_content)
+            write_bytes_atomic(props_path, encode_like(props_path, write_content))
             manager.remember_server_port(manager.get_server_port())
             request_minecraft_port_sync()
             manager.add_log("[Pannello] File server.properties modificato direttamente in modalità testo (creato backup server.properties.bak).")

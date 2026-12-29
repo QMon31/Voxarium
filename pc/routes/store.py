@@ -52,7 +52,7 @@ def api_store_install(req: InstallStoreRequest, request: Request):
     if manager.state in SERVER_RUNNING_STATES:
         raise HTTPException(
             status_code=409,
-            detail="Impossibile aggiornare la mod: il server Minecraft è in esecuzione e blocca i file .jar. Spegni il server prima di procedere."
+            detail="Impossibile installare la mod: il server Minecraft è in esecuzione e blocca i file .jar. Spegni il server prima di procedere."
         )
     server_dir = get_server_dir_path()
     active_inst = instance_manager.get_active_instance()

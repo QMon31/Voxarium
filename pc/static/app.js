@@ -44,6 +44,9 @@ function ensureAdminLogin() {
       if (!authData || !authData.token) return false;
       localStorage.setItem('mc_admin_token', authData.token);
       ok = true;
+      // Il WebSocket rifiutato senza PIN si riapre qui, chiunque abbia chiesto il PIN (prima restava chiuso se la
+      // prima richiesta era stata annullata)
+      if (!ws || ws.readyState === WebSocket.CLOSED) initWebSocket();
       return true;
     } catch (e) {
       return false;
@@ -100,6 +103,8 @@ function escapeJsAttr(str) {
 let ws = null;
 let currentStatus = null;
 let currentServerState = 'STOPPED';
+// Stessa regola del PC (server_fully_stopped): dopo un crash il server è già fermo
+const serverIsStopped = () => ['STOPPED', 'CRASHED', 'OFFLINE'].includes(currentServerState);
 let currentBackupData = null;
 let commandHistory = [];
 let historyIndex = -1;
@@ -598,6 +603,8 @@ document.addEventListener('DOMContentLoaded', () => {
 // WEBSOCKET & NETWORK
 // =========================================================
 function initWebSocket() {
+  // Già riaperto dall'accesso con il PIN mentre si aspettava la riconnessione
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const tok = localStorage.getItem('mc_admin_token');
   const wsUrl = `${protocol}//${window.location.host}/ws` + (tok ? `?token=${encodeURIComponent(tok)}` : '');
@@ -627,10 +634,7 @@ function initWebSocket() {
           msg.chat.forEach(m => renderChatMessage(m));
         }
         if (msg.errors && Array.isArray(msg.errors)) {
-          renderErrorsFeed(msg.errors);
-        }
-        if (msg.crash_reports && Array.isArray(msg.crash_reports)) {
-          renderCrashReportsList(msg.crash_reports);
+          fetchErrors();   // qui arrivano solo gli ultimi: l'elenco intero e i conteggi li legge fetchErrors
         }
         if (msg.network) {
           updateNetworkInfo(msg.network);
@@ -677,7 +681,7 @@ function initWebSocket() {
         if (typeof msg.enabled === 'boolean') {
           updateWhitelistPill(msg.enabled);
         }
-      } else if (msg.type === 'error' || msg.type === 'error_item') {
+      } else if (msg.type === 'error') {
         appendErrorItem(msg.data);
       } else if (msg.type === 'clear_errors') {
         clearErrorsUi();
@@ -689,7 +693,10 @@ function initWebSocket() {
 
   ws.onclose = (event) => {
     if (event && event.code === 4401) {
-      ensureAdminLogin().then(ok => { if (ok) setTimeout(initWebSocket, 300); });
+      // PIN inserito mentre questa connessione si apriva: basta riprovare con il nuovo accesso
+      const saved = localStorage.getItem('mc_admin_token');
+      if (saved && saved !== tok) setTimeout(initWebSocket, 300);
+      else ensureAdminLogin();
       return;
     }
     console.warn('[WS] Connessione chiusa. Riconnessione tra 2.5 secondi...');
@@ -761,11 +768,6 @@ function updateNetworkInfo(net) {
   }
   const mcPublicFull = document.getElementById('mc-public-ip-full');
   if (mcPublicFull) mcPublicFull.textContent = mcPub;
-
-  const upnpMappedPort = document.getElementById('upnp-mapped-port');
-  // Se il router non concede la porta del server se ne apre un'altra che porta al server: si mostrano entrambe
-  const extPort = upnp.external_port || mcPort;
-  if (upnpMappedPort) upnpMappedPort.textContent = extPort !== mcPort ? `${extPort} → ${mcPort} TCP` : `${mcPort} TCP`;
 
   const upnpExtIp = document.getElementById('upnp-external-ip');
   if (upnpExtIp) upnpExtIp.textContent = net.public_ip || '--';
@@ -956,7 +958,11 @@ function renderUPnPStatus(upnp) {
   const publicIpFull = document.getElementById('mc-public-ip-full');
 
   if (routerIpEl && upnp.router_ip) routerIpEl.textContent = upnp.router_ip;
-  if (mappedPortEl && upnp.port) mappedPortEl.textContent = `${upnp.port} TCP`;
+  // Se il router non concede la porta del server se ne apre un'altra che porta al server: si mostrano entrambe
+  if (mappedPortEl && upnp.port) {
+    const extPort = upnp.external_port || upnp.port;
+    mappedPortEl.textContent = extPort !== upnp.port ? `${extPort} → ${upnp.port} TCP` : `${upnp.port} TCP`;
+  }
   if (extIpEl && upnp.external_ip) extIpEl.textContent = upnp.external_ip;
   if (publicIpFull && upnp.display_address) publicIpFull.textContent = upnp.display_address;
 
@@ -1163,8 +1169,7 @@ function updateApkQrDisplay() {
 function copyApkDownloadUrl() {
   const inputUrl = document.getElementById('apk-download-url-input');
   if (!inputUrl) return;
-  copyRawText(inputUrl.value, null, t('header.copiato'));
-  showToast(t('msg.link_download_apk_copiato_negli'), 'success');
+  copyWithToast(inputUrl.value, null, t('msg.link_download_apk_copiato_negli'));
 }
 
 // =========================================================
@@ -1221,8 +1226,7 @@ function updateWebQrDisplay() {
 function copyWebUrl() {
   const input = document.getElementById('web-url-input');
   if (!input || !input.value) return;
-  copyRawText(input.value, null, t('header.copiato'));
-  showToast(t('web.indirizzo_copiato'), 'success');
+  copyWithToast(input.value, null, t('web.indirizzo_copiato'));
 }
 
 function isIosClient() {
@@ -1306,7 +1310,14 @@ window.addEventListener('touchmove', (e) => {
   }
 }, { passive: false });
 
+// Il grafico 24 ore si aggiorna da solo soltanto mentre la sua scheda è aperta
+function stopMetrics24hRefresh() {
+  clearInterval(metrics24hAutoRefreshTimer);
+  metrics24hAutoRefreshTimer = null;
+}
+
 function goHome() {
+  stopMetrics24hRefresh();
   localStorage.setItem('mc_active_tab', 'home');
 
   // Highlight snav-home in drawer, remove from others
@@ -1348,6 +1359,7 @@ function switchMainTab(tabId) {
     goHome();
     return;
   }
+  stopMetrics24hRefresh();
   localStorage.setItem('mc_active_tab', tabId);
 
   // Update sidebar navigation active item
@@ -1403,40 +1415,17 @@ function switchMainTab(tabId) {
   } else if (tabId === 'tab-mods') {
     loadModsList();
   } else if (tabId === 'tab-properties') {
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && metrics24hAutoRefreshTimer) {
-      clearInterval(metrics24hAutoRefreshTimer);
-      metrics24hAutoRefreshTimer = null;
-    }
     loadServerProperties();
   } else if (tabId === 'tab-metrics-24h') {
     loadMetrics24h();
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && !metrics24hAutoRefreshTimer) {
-      metrics24hAutoRefreshTimer = setInterval(() => loadMetrics24h(false), 60000);
-    }
+    metrics24hAutoRefreshTimer = setInterval(() => loadMetrics24h(false), 60000);
   } else if (tabId === 'tab-instances') {
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && metrics24hAutoRefreshTimer) {
-      clearInterval(metrics24hAutoRefreshTimer);
-      metrics24hAutoRefreshTimer = null;
-    }
     loadInstancesList(true);
   } else if (tabId === 'tab-files') {
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && metrics24hAutoRefreshTimer) {
-      clearInterval(metrics24hAutoRefreshTimer);
-      metrics24hAutoRefreshTimer = null;
-    }
     // Sul telefono il File Manager non c'è (come nell'app): niente elenco dei file
     if (window.innerWidth > 768) loadDirectoryFiles(currentFileManagerPath || '');
   } else if (tabId === 'tab-store') {
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && metrics24hAutoRefreshTimer) {
-      clearInterval(metrics24hAutoRefreshTimer);
-      metrics24hAutoRefreshTimer = null;
-    }
     executeStoreSearch(0);
-  } else {
-    if (typeof metrics24hAutoRefreshTimer !== 'undefined' && metrics24hAutoRefreshTimer) {
-      clearInterval(metrics24hAutoRefreshTimer);
-      metrics24hAutoRefreshTimer = null;
-    }
   }
 }
 
@@ -1488,10 +1477,10 @@ function renderFullStatus(data) {
   const backupStartBtn = document.getElementById('btn-backup-start-now');
   if (backupServerBadge) {
     backupServerBadge.textContent = currentServerState;
-    backupServerBadge.className = currentServerState === 'STOPPED' ? 'badge badge-emerald' : 'badge badge-amber';
+    backupServerBadge.className = serverIsStopped() ? 'badge badge-emerald' : 'badge badge-amber';
   }
   if (backupRunningWarn && (!currentBackupData || !currentBackupData.active)) {
-    if (currentServerState !== 'STOPPED') {
+    if (!serverIsStopped()) {
       backupRunningWarn.style.display = 'flex';
       if (backupStartBtn) backupStartBtn.disabled = true;
     } else {
@@ -1603,7 +1592,9 @@ function renderFullStatus(data) {
       } else {
         const countdownSec = Number.isFinite(Number(cp.countdown)) ? Number(cp.countdown) : 0;
         if (crashTitle) crashTitle.textContent = t('banner.server_si_chiuso_inaspettatamente_crash');
-        if (crashDesc) crashDesc.innerHTML = `${th('banner.riavvio_automatico_emergenza_tra')} <span id="crash-countdown-val">${countdownSec}</span> ${th('banner.secondi')}`;
+        // Riavvio su crash spento: nessun conto alla rovescia, il server riparte solo dall'utente
+        if (crashDesc && cp.auto_restart_enabled === false && countdownSec <= 0) crashDesc.textContent = t('banner.riavvio_automatico_spento');
+        else if (crashDesc) crashDesc.innerHTML = `${th('banner.riavvio_automatico_emergenza_tra')} <span id="crash-countdown-val">${countdownSec}</span> ${th('banner.secondi')}`;
       }
     } else {
       crashBanner.style.display = 'none';
@@ -2142,15 +2133,12 @@ function copyAllErrorsText() {
     return;
   }
   const text = cachedServerErrors.map(e => `[${e.time || ''}] [${e.level || 'ERROR'}] ${e.message || e.raw || ''}`).join('\n');
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      if (typeof showToast === 'function') showToast(t('msg.errori_copiati_negli_appunti', cachedServerErrors.length), 'success');
-    }).catch(() => {
-      copyRawText(text, null, t('msg.errori_copiati'));
-    });
-  } else {
-    copyRawText(text, null, t('msg.errori_copiati'));
-  }
+  copyWithToast(text, null, t('msg.errori_copiati_negli_appunti', cachedServerErrors.length));
+}
+
+function errorMatchesSearch(e) {
+  return !serverErrorsSearchQuery || (e.message || '').toLowerCase().includes(serverErrorsSearchQuery) ||
+    (e.raw || '').toLowerCase().includes(serverErrorsSearchQuery);
 }
 
 function renderErrorsFeed(errors) {
@@ -2161,14 +2149,7 @@ function renderErrorsFeed(errors) {
     return;
   }
 
-  let list = errors;
-  if (serverErrorsSearchQuery) {
-    list = list.filter(e => {
-      const m = (e.message || '').toLowerCase();
-      const r = (e.raw || '').toLowerCase();
-      return m.includes(serverErrorsSearchQuery) || r.includes(serverErrorsSearchQuery);
-    });
-  }
+  const list = errors.filter(errorMatchesSearch);
 
   if (list.length === 0) {
     container.innerHTML = `<div class="empty-state">${th('msg.nessun_errore_corrisponde_filtro_2')}<strong>${escapeHtml(serverErrorsSearchQuery)}</strong>".</div>`;
@@ -2209,18 +2190,12 @@ function copyErrorItemText(e, btn) {
   const rawEl = item.querySelector('.error-raw-preview');
   const textToCopy = rawEl ? rawEl.textContent : (msgEl ? msgEl.textContent : '');
   if (!textToCopy) return;
-  copyRawText(textToCopy, btn, t('msg.copiato'));
-  if (typeof showToast === 'function') {
-    showToast(t('msg.testo_errore_copiato'), 'info');
-  }
+  copyWithToast(textToCopy, btn, t('msg.testo_errore_copiato'), 'info');
 }
 
 function appendErrorItem(err) {
   const container = document.getElementById('errors-feed-container');
   if (!container) return;
-  const empty = container.querySelector('.empty-state');
-  if (empty) empty.remove();
-
   cachedServerErrors.push(err);
   updateText('errors-feed-count', cachedServerErrors.length);
 
@@ -2243,7 +2218,12 @@ function appendErrorItem(err) {
     <div class="error-msg-text">${escapeHtml(err.message || err.raw || t('msg.errore'))}</div>
     ${err.raw && err.raw !== err.message ? `<div class="error-raw-preview">${escapeHtml(err.raw)}</div>` : ''}
   `;
-  container.insertBefore(item, container.firstChild);
+  // Con una ricerca attiva si mostra solo se corrisponde, come nell'elenco
+  if (errorMatchesSearch(err)) {
+    const empty = container.querySelector('.empty-state');
+    if (empty) empty.remove();
+    container.insertBefore(item, container.firstChild);
+  }
 
   // Prevent memory leak by keeping at most 200 items in DOM
   while (container.children.length > 200) {
@@ -2345,7 +2325,7 @@ async function openCrashReport(filename) {
             <div class="crash-triage-title">${th('msg.diagnostica_rapida_crash')}</div>
             <div class="crash-triage-detail">
               ${desc ? `<div><b>${th('msg.descrizione')}</b> ${escapeHtml(desc)}</div>` : ''}
-              ${exc ? `<div style="color: #f0788c; margin-top: 2px;"><b>Eccezione:</b> ${escapeHtml(exc)}</div>` : ''}
+              ${exc ? `<div style="color: #f0788c; margin-top: 2px;"><b>${th('msg.eccezione')}</b> ${escapeHtml(exc)}</div>` : ''}
               ${suspectedMod ? `<div style="color: #e3b35a; margin-top: 2px;"><b>${escapeHtml(suspectedMod)}</b></div>` : ''}
             </div>
           `;
@@ -2379,10 +2359,7 @@ function copyCrashReportContent(btn) {
     if (typeof showToast === 'function') showToast(t('msg.nessun_testo_copiare'), 'warning');
     return;
   }
-  copyRawText(text, btn, t('header.copiato'));
-  if (typeof showToast === 'function') {
-    showToast(t('msg.crash_report_copiato_negli_appunti'), 'success');
-  }
+  copyWithToast(text, btn, t('msg.crash_report_copiato_negli_appunti'));
 }
 
 function downloadCrashReportFile() {
@@ -2519,18 +2496,28 @@ let cachedConsoleLogs = [];
 let activeConsoleLevelFilter = 'all'; // 'all', 'errors', 'chat'
 let consoleSearchQuery = '';
 
+// Chat dei giocatori: "<Nome> testo" subito dopo l'intestazione della riga (stessa regola di server_manager.py).
+// Un "<" e un ">" qualsiasi non bastano: li hanno anche le righe Java come "at Foo.<init>(Foo.java:10)"
+const CHAT_LOG_LINE = /\]:\s+(?:\[Not Secure\]\s+)?<[^<>]+>\s/;
+
+// Tipo di riga della console, per i colori, i filtri e i contatori
+function classifyLogLine(line) {
+  if (line.includes('[Pannello/ALLARME]') || line.includes('[Pannello/CRITICO]') || line.includes('/ERROR]') || line.includes('Exception:')) return 'error';
+  if (line.includes('/WARN]') || line.includes('WARNING')) return 'warn';
+  if (line.includes('[Pannello]')) return 'panel';
+  if (line.startsWith('>')) return 'cmd';
+  if (CHAT_LOG_LINE.test(line)) return 'chat';
+  return 'info';
+}
+
 function updateConsoleCounters() {
   let countAll = cachedConsoleLogs.length;
   let countErrors = 0;
   let countChat = 0;
   for (let i = 0; i < cachedConsoleLogs.length; i++) {
-    const l = cachedConsoleLogs[i];
-    if (l.includes('[Pannello/ALLARME]') || l.includes('[Pannello/CRITICO]') || l.includes('/ERROR]') || l.includes('Exception:') || l.includes('/WARN]') || l.includes('WARNING')) {
-      countErrors++;
-    }
-    if (l.includes('<') && l.includes('>')) {
-      countChat++;
-    }
+    const type = classifyLogLine(cachedConsoleLogs[i]);
+    if (type === 'error' || type === 'warn') countErrors++;
+    else if (type === 'chat') countChat++;
   }
   const elAll = document.getElementById('cfilter-count-all');
   const elErrors = document.getElementById('cfilter-count-errors');
@@ -2564,26 +2551,8 @@ function appendLogLine(line) {
   const div = document.createElement('div');
   div.className = 'log-line';
 
-  let type = 'info';
-  if (line.includes('[Pannello/ALLARME]') || line.includes('[Pannello/CRITICO]') || line.includes('/ERROR]') || line.includes('Exception:')) {
-    div.classList.add('log-error');
-    type = 'error';
-  } else if (line.includes('/WARN]') || line.includes('WARNING')) {
-    div.classList.add('log-warn');
-    type = 'warn';
-  } else if (line.includes('[Pannello]')) {
-    div.classList.add('log-panel');
-    type = 'panel';
-  } else if (line.startsWith('>')) {
-    div.classList.add('log-cmd');
-    type = 'cmd';
-  } else if (line.includes('<') && line.includes('>')) {
-    div.classList.add('log-chat');
-    type = 'chat';
-  } else {
-    div.classList.add('log-info');
-    type = 'info';
-  }
+  const type = classifyLogLine(line);
+  div.classList.add(`log-${type}`);
   div.dataset.logType = type;
   div.textContent = line;
 
@@ -2683,15 +2652,7 @@ function copyConsoleLogs() {
     return;
   }
   const text = terminal.innerText;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      if (typeof showToast === 'function') showToast(t('msg.log_console_copiati_negli_appunti'), 'success');
-    }).catch(() => {
-      copyRawText(text, null, t('msg.log_copiati'));
-    });
-  } else {
-    copyRawText(text, null, t('msg.log_copiati'));
-  }
+  copyWithToast(text, null, t('msg.log_console_copiati_negli_appunti'));
 }
 
 function downloadConsoleLogs() {
@@ -2921,7 +2882,7 @@ function refreshPlayers() {
 }
 
 function actionKickPlayer(name) {
-  const reason = prompt(t('msg.espellere_motivo_opzionale', name), "Espulso dall'amministratore");
+  const reason = prompt(t('msg.espellere_motivo_opzionale', name), t('defaults.espulso_dall_amministratore'));
   if (reason !== null) {
     sendServerCommand(`kick ${name} ${reason}`);
     if (typeof showToast === 'function') showToast(t('msg.espulsione_inviata', name), 'info');
@@ -3183,6 +3144,9 @@ async function resetCrashLock() {
 // =========================================================
 // SETTINGS MODAL
 // =========================================================
+let loadedAutostart = false;   // com'era l'avvio automatico all'apertura delle Impostazioni
+let loadedServerPort = '';
+
 async function openSettingsModal() {
   // Mobile / phone detection: hide Windows startup row on phones
   const isMobileClient = window.innerWidth <= 768 || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
@@ -3200,6 +3164,7 @@ async function openSettingsModal() {
       document.getElementById('cfg-server-dir').value = cfg.server_dir || '';
       document.getElementById('cfg-server-run-bat').value = cfg.server_run_bat || '';
       document.getElementById('cfg-server-port').value = cfg.server_port || '';
+      loadedServerPort = document.getElementById('cfg-server-port').value;
       document.getElementById('cfg-restart-interval').value = cfg.scheduled_restart_interval_minutes || 240;
       if (document.getElementById('cfg-scheduled-restart')) {
         document.getElementById('cfg-scheduled-restart').checked = cfg.scheduled_restart_enabled !== false;
@@ -3243,7 +3208,7 @@ async function openSettingsModal() {
       if (resAuto.ok) {
         const dataAuto = await resAuto.json();
         const chkAuto = document.getElementById('cfg-autostart-boot');
-        if (chkAuto) chkAuto.checked = !!dataAuto.autostart;
+        if (chkAuto) chkAuto.checked = loadedAutostart = !!dataAuto.autostart;
       }
     } catch (e) {}
   }
@@ -3286,10 +3251,12 @@ async function saveSettings(e) {
   const reqPinChk = document.getElementById('cfg-require-pin');
   const pushTopicInput = document.getElementById('cfg-push-topic');
 
+  const serverPort = document.getElementById('cfg-server-port').value;
   const payload = {
     server_dir: document.getElementById('cfg-server-dir').value.trim(),
     server_run_bat: document.getElementById('cfg-server-run-bat').value.trim(),
-    server_port: parseInt(document.getElementById('cfg-server-port').value, 10),
+    // Solo se cambiata: scegliendo un'altra cartella, la porta del server di prima finiva nel server nuovo
+    server_port: serverPort !== loadedServerPort ? parseInt(serverPort, 10) : undefined,
     scheduled_restart_enabled: schedChk ? schedChk.checked : true,
     scheduled_restart_interval_minutes: parseInt(document.getElementById('cfg-restart-interval').value, 10),
     chat_warnings_enabled: document.getElementById('cfg-chat-warnings').checked,
@@ -3321,19 +3288,35 @@ async function saveSettings(e) {
       return;
     }
     if (savedCfg && savedCfg.config) renderDefaultPinBanner(savedCfg.config.admin_pin_is_default);
+    loadedServerPort = serverPort;
+
+    // Avvio automatico, Eco e Anti-Lag si salvano a parte: se uno non riesce non si dice "salvate con successo"
+    const failures = [];
+    const savePart = async (url, body, label) => {
+      let detail = '';
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.status !== 'error') return true;
+        detail = d.detail || d.message || '';
+      } catch (err) {
+        detail = err.message;
+      }
+      failures.push(t('msg.impostazione_non_salvata', label, detail).trim());
+      return false;
+    };
 
     // Avvio automatico del PC Host: si salva solo dalla finestra sul PC Host (da un altro PC era quella del PC Host,
     // non del proprio)
     if (!isMobileClient && isLocalHostClient() && !document.body.classList.contains('is-remote-client')) {
       const autoEl = document.getElementById('cfg-autostart-boot');
-      if (autoEl) {
-        try {
-          await fetch('/api/autostart', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: autoEl.checked })
-          });
-        } catch (ae) {}
+      // Solo se cambiato: dove non si può gestire (Linux senza il servizio) ogni salvataggio dava errore
+      if (autoEl && autoEl.checked !== loadedAutostart && await savePart('/api/autostart', { enabled: autoEl.checked }, t('ui.avvia_automaticamente_windows'))) {
+        loadedAutostart = autoEl.checked;
       }
     }
 
@@ -3341,49 +3324,29 @@ async function saveSettings(e) {
     const chkEco = document.getElementById('cfg-eco-enabled');
     const selEco = document.getElementById('cfg-eco-minutes');
     if (chkEco && selEco) {
-      try {
-        await fetch('/api/eco-mode', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            enabled: chkEco.checked,
-            minutes: parseInt(selEco.value, 10) || 30
-          })
-        });
-      } catch (ee) {}
+      await savePart('/api/eco-mode', { enabled: chkEco.checked, minutes: parseInt(selEco.value, 10) || 30 }, 'Eco');
     }
 
     // Save Anti-Lag Watchdog
     const chkAl = document.getElementById('cfg-antilag-enabled');
     const chkClean = document.getElementById('cfg-antilag-autoclean');
     if (chkAl && chkClean) {
-      try {
-        await fetch('/api/anti-lag', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            enabled: chkAl.checked,
-            auto_clean: chkClean.checked
-          })
-        });
-      } catch (ale) {}
+      await savePart('/api/anti-lag', { enabled: chkAl.checked, auto_clean: chkClean.checked }, 'Anti-Lag');
     }
 
+    // Con un errore la finestra resta aperta, per riprovare
+    failures.forEach(msg => showToast(msg, 'error', 12000));
     // Save JVM Tuning (se la RAM è rifiutata la finestra resta aperta con l'errore)
     if (!(await saveJvmTuningFromSettings())) return;
-
-    if (res.ok) {
+    if (!failures.length) {
       closeSettingsModal();
       showToast(t('msg.impostazioni_configurazione_salvate_successo'), 'success');
-      if (savedCfg && savedCfg.port_restart_needed) {
-        showToast(t('msg.porta_cambiata_riavvia_server_minecraft'), 'info');
-      }
-      fetchStatusHttp();
-      fetchInitialNetworkInfo();   // nuova porta nell'IP da copiare (il router la apre subito dopo)
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      showToast((t('msg.errore_salvataggio') + " ") + (errData.detail || res.statusText || res.status), 'error');
     }
+    if (savedCfg && savedCfg.port_restart_needed) {
+      showToast(t('msg.porta_cambiata_riavvia_server_minecraft'), 'info');
+    }
+    fetchStatusHttp();
+    fetchInitialNetworkInfo();   // nuova porta nell'IP da copiare (il router la apre subito dopo)
   } catch (e) {
     showToast(t('msg.errore_salvataggio_impostazioni', e), 'error');
   }
@@ -3570,23 +3533,34 @@ function drawChart() {
 // =========================================================
 // UNIVERSAL CLIPBOARD (Android Bridge + API + ExecCommand Fallback)
 // =========================================================
-function copyRawText(text, btnElement, successMsg = t('header.copiato')) {
-  if (!text) return;
+// Scritta "Copiato!" sul pulsante. Quella di partenza si tiene una volta sola: con due clic ravvicinati la seconda
+// copia salvava "Copiato!" come testo originale e il pulsante restava così
+const copiedButtons = new WeakMap();
+function flashCopied(btn, msg) {
+  if (!btn) return;
+  const prev = copiedButtons.get(btn);
+  if (prev) clearTimeout(prev.timer);
+  const orig = prev ? prev.orig : btn.innerHTML;
+  btn.innerHTML = msg;
+  btn.style.color = '#9ccc65';
+  const timer = setTimeout(() => {
+    btn.innerHTML = orig;
+    btn.style.color = '';
+    copiedButtons.delete(btn);
+  }, 1500);
+  copiedButtons.set(btn, { orig, timer });
+}
+
+// Vero se il testo è finito davvero negli appunti (navigator.clipboard manca in http da un altro dispositivo)
+async function copyRawText(text, btnElement, successMsg = t('header.copiato')) {
+  if (!text) return false;
 
   // 1. Android Native Bridge
   if (window.AndroidBridge && typeof window.AndroidBridge.copyToClipboard === 'function') {
     try {
       window.AndroidBridge.copyToClipboard(text);
-      if (btnElement) {
-        const orig = btnElement.innerHTML;
-        btnElement.innerHTML = successMsg;
-        btnElement.style.color = '#9ccc65';
-        setTimeout(() => {
-          btnElement.innerHTML = orig;
-          btnElement.style.color = '';
-        }, 1500);
-      }
-      return;
+      flashCopied(btnElement, successMsg);
+      return true;
     } catch (e) {
       console.warn('[Bridge] Errore copia bridge Android:', e);
     }
@@ -3594,23 +3568,15 @@ function copyRawText(text, btnElement, successMsg = t('header.copiato')) {
 
   // 2. Standard navigator.clipboard
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      if (btnElement) {
-        const orig = btnElement.innerHTML;
-        btnElement.innerHTML = successMsg;
-        btnElement.style.color = '#9ccc65';
-        setTimeout(() => {
-          btnElement.innerHTML = orig;
-          btnElement.style.color = '';
-        }, 1500);
-      }
-    }).catch(() => {
-      fallbackExecCopy(text, btnElement, successMsg);
-    });
-  } else {
-    // 3. Fallback execCommand
-    fallbackExecCopy(text, btnElement, successMsg);
+    try {
+      await navigator.clipboard.writeText(text);
+      flashCopied(btnElement, successMsg);
+      return true;
+    } catch (e) {}
   }
+
+  // 3. Fallback execCommand
+  return fallbackExecCopy(text, btnElement, successMsg);
 }
 
 function fallbackExecCopy(text, btnElement, successMsg) {
@@ -3626,18 +3592,18 @@ function fallbackExecCopy(text, btnElement, successMsg) {
     temp.select();
     const successful = document.execCommand('copy');
     document.body.removeChild(temp);
-    if (successful && btnElement) {
-      const orig = btnElement.innerHTML;
-      btnElement.innerHTML = successMsg;
-      btnElement.style.color = '#9ccc65';
-      setTimeout(() => {
-        btnElement.innerHTML = orig;
-        btnElement.style.color = '';
-      }, 1500);
-    }
+    if (successful) flashCopied(btnElement, successMsg);
+    return !!successful;
   } catch (err) {
     console.error('Fallback execCommand fallito', err);
+    return false;
   }
+}
+
+// Copia con avviso: "copiato" solo se la copia è riuscita
+async function copyWithToast(text, btnElement, toastMsg, level = 'success') {
+  const ok = await copyRawText(text, btnElement);
+  showToast(ok ? toastMsg : t('msg.impossibile_copiare_negli_appunti'), ok ? level : 'error');
 }
 
 function copyToClipboard(elementIdOrText) {
@@ -3650,10 +3616,7 @@ function copyToClipboard(elementIdOrText) {
   } else {
     text = String(elementIdOrText || '').trim();
   }
-  copyRawText(text, btn, t('header.copiato'));
-  if (typeof showToast === 'function') {
-    showToast(t('tpl.copiato_negli_appunti', text), 'info');
-  }
+  copyWithToast(text, btn, t('tpl.copiato_negli_appunti', text), 'info');
 }
 
 function escapeHtml(text) {
@@ -3740,7 +3703,7 @@ function renderBackupStatus(backup) {
 
   if (serverStateBadge) {
     serverStateBadge.textContent = currentServerState;
-    serverStateBadge.className = currentServerState === 'STOPPED' ? 'badge badge-emerald' : 'badge badge-amber';
+    serverStateBadge.className = serverIsStopped() ? 'badge badge-emerald' : 'badge badge-amber';
   }
 
   // Ogni server ha il suo file di backup (Backup_NomeServer.zip)
@@ -3967,14 +3930,6 @@ function notifyBackupEnd(bData, isCompleted) {
   } else {
     showToast(t('msg.backup_server_completato_successo', formatSizeHuman(bData.processed_mb)), 'success');
   }
-  if (window.Notification && Notification.permission === 'granted') {
-    try {
-      new Notification(t('msg.backup_server_completato'), {
-        body: warnings.length ? warnings.join(' ') : t('msg.backup_terminato_successo', formatSizeHuman(bData.processed_mb)),
-        icon: '/static/minecraft_block.png'
-      });
-    } catch (_) {}
-  }
 }
 
 function startBackupPolling() {
@@ -4061,11 +4016,11 @@ async function openBackupModal() {
 
   if (serverBadge) {
     serverBadge.textContent = currentServerState;
-    serverBadge.className = currentServerState === 'STOPPED' ? 'badge badge-emerald' : 'badge badge-amber';
+    serverBadge.className = serverIsStopped() ? 'badge badge-emerald' : 'badge badge-amber';
   }
 
   // Check if server is running: MUST BE STOPPED TO AVOID CORRUPTING FILES
-  if (currentServerState !== 'STOPPED') {
+  if (!serverIsStopped()) {
     if (warn) warn.style.display = 'flex';
     if (startBtn) {
       startBtn.disabled = true;
@@ -4100,7 +4055,7 @@ function closeBackupModal() {
 }
 
 async function triggerServerBackup() {
-  if (currentServerState !== 'STOPPED') {
+  if (!serverIsStopped()) {
     showToast(t('msg.server_minecraft_deve_essere_completamente'), "warning");
     return;
   }
@@ -5036,7 +4991,6 @@ const FULL_MINECRAFT_COMMANDS = [
     params: [
       { id: "selector", type: "select", label: t('msg.bersaglio'), options: [
         { label: t('msg.oggetti_caduti_terra_type_item'), val: "@e[type=item]" },
-        { label: t('msg.tutti_mostri_ostili_type_monster'), val: "@e[type=monster]" },
         { label: t('msg.frecce_proiettili_terra_type_arrow'), val: "@e[type=arrow]" },
         { label: t('msg.tutte_entita_tranne_player_type'), val: "@e[type=!player]" }
       ], default: "@e[type=item]" }
@@ -5104,13 +5058,9 @@ const FULL_MINECRAFT_COMMANDS = [
     category: "teleport",
     catName: t('msg.teletrasporto'),
     desc: t('msg.sblocca_tutti_progressi_trofei_giocatore'),
-    template: (p) => `advancement grant ${p.target || '@p'} ${p.type || 'everything'}`,
+    template: (p) => `advancement grant ${p.target || '@p'} everything`,
     params: [
-      { id: "target", type: "player", label: t('msg.giocatore'), default: "@p" },
-      { id: "type", type: "select", label: t('msg.avanzamenti'), options: [
-        { label: t('msg.tutti_progressi_everything'), val: "everything" },
-        { label: t('msg.solo_capitolo_attuale_through'), val: "through" }
-      ], default: "everything" }
+      { id: "target", type: "player", label: t('msg.giocatore'), default: "@p" }
     ]
   },
 
@@ -5387,7 +5337,7 @@ const FULL_MINECRAFT_COMMANDS = [
     category: "structures",
     catName: t('msg.strutture_costruzione'),
     desc: t('msg.mostra_titolo_o_sottotitolo_gigante'),
-    template: (p) => `title ${p.target || '@a'} ${p.type || 'title'} {"text":"${p.text || 'BENVENUTI!'}","color":"${p.color || 'gold'}","bold":true}`,
+    template: (p) => `title ${p.target || '@a'} ${p.type || 'title'} {"text":${JSON.stringify(p.text || 'BENVENUTI!')},"color":"${p.color || 'gold'}","bold":true}`,
     params: [
       { id: "target", type: "player", label: t('msg.destinatario'), default: "@a" },
       { id: "type", type: "select", label: t('msg.posizione'), options: [
@@ -5553,7 +5503,7 @@ function renderCommands() {
       <div class="cmd-empty-state" style="grid-column: 1 / -1;">
         <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
         <h4>${th('msg.nessun_comando_trovato')}</h4>
-        <p>${th('msg.nessun_comando_corrisponde')}<strong>${escapeHtml(query)}</strong>${th('msg.prova_parole_come')} <em>keep</em>, <em>tp</em>, <em>meteo</em>, <em>op</em> o <em>giorno</em>.</p>
+        <p>${th('msg.nessun_comando_corrisponde')}<strong>${escapeHtml(query)}</strong>${th('msg.prova_parole_come')} <em>keep</em>, <em>tp</em>, <em>meteo</em>, <em>op</em> ${th('ui.oppure')} <em>giorno</em>.</p>
       </div>
     `;
     return;
@@ -5587,7 +5537,7 @@ function renderCommands() {
             <option value="@s" ${curVal === '@s' ? 'selected' : ''}>${th('msg.s_te_stesso_esecutore')}</option>
           `;
           if (onlinePlayerNames.length > 0) {
-            optionsHtml += `<optgroup label="Giocatori Online">`;
+            optionsHtml += `<optgroup label="${th('status.giocatori_online')}">`;
             onlinePlayerNames.forEach(pName => {
               optionsHtml += `<option value="${escapeHtml(pName)}" ${curVal === pName ? 'selected' : ''}>${escapeHtml(pName)}</option>`;
             });
@@ -6267,7 +6217,7 @@ async function toggleMod(filename, btn) {
     const data = await res.json();
     if (res.ok && data.status === 'success') {
       if (typeof showToast === 'function') {
-        showToast(`Mod ${data.enabled ? 'attivata' : 'disattivata'}: ${escapeHtml(data.new_filename || filename)}`, 'success');
+        showToast(t(data.enabled ? 'msg.mod_attivata' : 'msg.mod_disattivata', data.new_filename || filename), 'success');
       }
       if (currentServerState === 'ONLINE') {
         notifyModsRestartRequired();
@@ -6375,7 +6325,7 @@ async function handleModFilesSelect(fileList) {
   if (dropzone) {
     dropzone.innerHTML = `
       <div class="dropzone-icon"></div>
-      <div class="dropzone-text"><b>${th('ui.trascina_qui_file_jar_nuove')}</b> oppure <u>${th('ui.clicca_sfogliare_dal_computer')}</u></div>
+      <div class="dropzone-text"><b>${th('ui.trascina_qui_file_jar_nuove')}</b> ${th('ui.oppure')} <u>${th('ui.clicca_sfogliare_dal_computer')}</u></div>
       <div class="dropzone-sub">${th('ui.file_verranno_installati_istantaneamente_nella')} <code>mods</code> ${th('ui.server_minecraft')}</div>
     `;
   }
@@ -6749,13 +6699,7 @@ function copyRawPropertiesText() {
     if (typeof showToast === 'function') showToast(t('msg.nessun_contenuto_copiare'), 'warning');
     return;
   }
-  navigator.clipboard.writeText(rawTextarea.value).then(() => {
-    if (typeof showToast === 'function') showToast(t('msg.testo_server_properties_copiato_negli'), 'success');
-  }).catch(() => {
-    rawTextarea.select();
-    document.execCommand('copy');
-    if (typeof showToast === 'function') showToast(t('msg.testo_server_properties_copiato'), 'success');
-  });
+  copyWithToast(rawTextarea.value, null, t('msg.testo_server_properties_copiato_negli'));
 }
 
 function filterPropertiesForm() {
@@ -7857,7 +7801,7 @@ async function loadAvailableBackups() {
 }
 
 async function confirmRestoreBackup(sourcePath, filename) {
-  if (currentServerState !== 'STOPPED') {
+  if (!serverIsStopped()) {
     showToast(t('msg.server_minecraft_attualmente_acceso_spegni'), 'warning');
     return;
   }
@@ -7984,7 +7928,7 @@ function submitCustomGiveItem() {
 
 function promptPlayerKick() {
   if (!activePlayerForActions) return;
-  const reason = prompt(t('msg.espellere_motivo_opzionale', activePlayerForActions), "Espulso dall'amministratore");
+  const reason = prompt(t('msg.espellere_motivo_opzionale', activePlayerForActions), t('defaults.espulso_dall_amministratore'));
   if (reason !== null) {
     submitPlayerQuickAction('kick', reason);
   }
@@ -7992,7 +7936,7 @@ function promptPlayerKick() {
 
 function promptPlayerBan() {
   if (!activePlayerForActions) return;
-  const reason = prompt(t('msg.bannare_permanentemente_motivo_opzionale', activePlayerForActions), "Bannato dall'amministratore");
+  const reason = prompt(t('msg.bannare_permanentemente_motivo_opzionale', activePlayerForActions), t('defaults.bannato_dall_amministratore'));
   if (reason !== null) {
     submitPlayerQuickAction('ban', reason);
   }
@@ -8198,17 +8142,7 @@ async function copyConfigFileContent() {
     showToast(t('msg.nessun_testo_copiare_2'), 'warning');
     return;
   }
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(txt.value);
-    } else {
-      txt.select();
-      document.execCommand('copy');
-    }
-    showToast(t('msg.testo_copiato_negli_appunti_caratteri', txt.value.length), 'success');
-  } catch (e) {
-    showToast(t('msg.impossibile_copiare_negli_appunti'), 'error');
-  }
+  await copyWithToast(txt.value, null, t('msg.testo_copiato_negli_appunti_caratteri', txt.value.length));
 }
 
 async function restoreConfigFileBackup() {
@@ -8366,7 +8300,6 @@ async function copyDiagnosticReport() {
     reportText = [
       '=== REPORT DIAGNOSTICO VOXARIUM ===',
       `• Versione: v${s.version} (Build ${s.build}) - ${s.release_channel}`,
-      `• Data Release: ${s.release_date}`,
       `• Sistema Operativo: ${s.os}`,
       `• Python Runtime: v${s.python_version}`,
       `• Java Runtime: ${s.java_version}`,
@@ -8383,21 +8316,7 @@ async function copyDiagnosticReport() {
     reportText = `Voxarium\nOS: Windows (Host PC)\nGenerato il: ${new Date().toLocaleString()}`;
   }
 
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(reportText);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = reportText;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
-    showToast(t('msg.report_diagnostico_copiato_negli_appunti'), 'success');
-  } catch (err) {
-    showToast((t('msg.errore_durante_copia_report') + " ") + err.message, 'error');
-  }
+  await copyWithToast(reportText, null, t('msg.report_diagnostico_copiato_negli_appunti'));
 }
 
 async function openProgramFolderOnPc() {
@@ -8448,8 +8367,7 @@ function filterChangelogBySearch() {
       footerCount.textContent = t('msg.trovati_elementi', matchCount, query);
       footerCount.style.color = matchCount > 0 ? '#8db6e8' : '#f0788c';
     } else {
-      footerCount.textContent = t('msg.novita_versioni_archiviate', 14, 'v4.9.5', 7);
-      footerCount.style.color = '#9a9ca2';
+      footerCount.textContent = '';
     }
   }
 }
@@ -8603,6 +8521,15 @@ async function manualRefreshVersions() {
   }
 }
 
+// Versione proposta per ogni tipo di server, finché non se ne sceglie un'altra
+const DEFAULT_MC_VERSION = { forge: '1.20.1', neoforge: '1.20.1', vanilla: '1.20.1', paper: '1.20.4', fabric: '1.21.1' };
+
+// Dopo aver riempito l'elenco: resta la versione già scelta, altrimenti quella proposta o, se manca, la prima
+function selectInstallerVersion(sel, prevVal, defaultVal) {
+  const values = Array.from(sel.options).map(o => o.value);
+  sel.value = [prevVal, defaultVal].find(v => v && values.includes(v)) || values[0] || '';
+}
+
 function renderNeoForgeVersions(includeSnapshots) {
   const sel = document.getElementById('neoforge-inst-version');
   const hint = document.getElementById('neoforge-count-hint');
@@ -8621,7 +8548,6 @@ function renderNeoForgeVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Minecraft ${v.mc_version} (NeoForge ${v.neoforge_version || v.version})`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.1' || v.mc_version === '1.20.4' || v.mc_version === '1.20.1') && !prevVal) opt.selected = true;
       grpRel.appendChild(opt);
     });
     sel.appendChild(grpRel);
@@ -8644,7 +8570,6 @@ function renderNeoForgeVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Minecraft ${v.mc_version} (NeoForge ${v.neoforge_version || v.version})`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.1' || v.mc_version === '1.20.4' || v.mc_version === '1.20.1') && !prevVal) opt.selected = true;
       sel.appendChild(opt);
     });
 
@@ -8653,9 +8578,7 @@ function renderNeoForgeVersions(includeSnapshots) {
     }
   }
 
-  if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-    sel.value = prevVal;
-  }
+  selectInstallerVersion(sel, prevVal, DEFAULT_MC_VERSION.neoforge);
 }
 
 function toggleNeoForgeBuilds() {
@@ -8677,12 +8600,9 @@ function renderForgeVersions() {
     const opt = document.createElement('option');
     opt.value = mc;
     opt.textContent = v.label || `Minecraft ${mc} (Forge ${forge || 'Latest'})`;
-    if (mc === '26.3' || (v.recommended && !prevVal) || mc === '1.20.1') opt.selected = true;
     sel.appendChild(opt);
   });
-  if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-    sel.value = prevVal;
-  }
+  selectInstallerVersion(sel, prevVal, DEFAULT_MC_VERSION.forge);
   if (hint) {
     hint.textContent = t('msg.versioni_ufficiali_forge_disponibili_fino', cachedForgeVersions.length, '26.3', '1.1');
   }
@@ -8706,7 +8626,6 @@ function renderVanillaVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Minecraft ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.4' || v.mc_version === '1.20.1') && !prevVal) opt.selected = true;
       grpRel.appendChild(opt);
     });
     sel.appendChild(grpRel);
@@ -8729,7 +8648,6 @@ function renderVanillaVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Minecraft ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.4' || v.mc_version === '1.20.1') && !prevVal) opt.selected = true;
       sel.appendChild(opt);
     });
 
@@ -8738,9 +8656,7 @@ function renderVanillaVersions(includeSnapshots) {
     }
   }
 
-  if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-    sel.value = prevVal;
-  }
+  selectInstallerVersion(sel, prevVal, DEFAULT_MC_VERSION.vanilla);
 }
 
 function renderPaperVersions(includeSnapshots) {
@@ -8761,7 +8677,6 @@ function renderPaperVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Paper ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.20.4') && !prevVal) opt.selected = true;
       grpRel.appendChild(opt);
     });
     sel.appendChild(grpRel);
@@ -8784,7 +8699,6 @@ function renderPaperVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Paper ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.20.4') && !prevVal) opt.selected = true;
       sel.appendChild(opt);
     });
 
@@ -8793,9 +8707,7 @@ function renderPaperVersions(includeSnapshots) {
     }
   }
 
-  if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-    sel.value = prevVal;
-  }
+  selectInstallerVersion(sel, prevVal, DEFAULT_MC_VERSION.paper);
 }
 
 function renderFabricVersions(includeSnapshots) {
@@ -8816,7 +8728,6 @@ function renderFabricVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Fabric ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.1') && !prevVal) opt.selected = true;
       grpRel.appendChild(opt);
     });
     sel.appendChild(grpRel);
@@ -8839,7 +8750,6 @@ function renderFabricVersions(includeSnapshots) {
       const opt = document.createElement('option');
       opt.value = v.mc_version || v.mc;
       opt.textContent = v.label || `Fabric ${v.mc_version}`;
-      if ((v.mc_version === '26.3' || v.mc_version === '1.21.1') && !prevVal) opt.selected = true;
       sel.appendChild(opt);
     });
 
@@ -8848,9 +8758,7 @@ function renderFabricVersions(includeSnapshots) {
     }
   }
 
-  if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-    sel.value = prevVal;
-  }
+  selectInstallerVersion(sel, prevVal, DEFAULT_MC_VERSION.fabric);
 }
 
 function toggleVanillaSnapshots() {
@@ -8871,7 +8779,7 @@ function toggleFabricSnapshots() {
 let cachedDesktopDir = '';
 function getInstallerFolder(folderName) {
   if (cachedDesktopDir) {
-    return cachedDesktopDir.replace(/[\\/]+$/, '') + '\\' + folderName;
+    return cachedDesktopDir.replace(/[\\/]+$/, '') + (cachedDesktopDir.startsWith('/') ? '/' : '\\') + folderName;
   }
   return folderName;
 }
@@ -8979,7 +8887,7 @@ function selectServerType(type) {
         <li>${th('msg.zero_mod_o_complessita_massima')}</li>
         <li>${th('ui.accetta_automaticamente_l')}<code>eula.txt</code> ${th('ui.mojang')}</li>
         <li>${th('msg.genera')} <code>server.properties</code> ${th('msg.porta_upnp_ram_allocata')}</li>
-        <li>${th('msg.crea_script_avvio_rapido')} <code>run.bat</code> ottimizzato.</li>
+        <li>${th('msg.crea_script_avvio_rapido')} <code>run.bat</code> ${th('msg.ottimizzato')}</li>
         <li>${th('msg.collega_server_vanilla_direttamente_pannello')}</li>
       `;
     }
@@ -9091,9 +8999,13 @@ async function openForgeInstallerModal() {
     }
 
     // Default Directory
-    if (inputDir && (!inputDir.value || inputDir.value.trim() === '')) {
-      if (data.desktop_dir) cachedDesktopDir = data.desktop_dir;
+    if (data.desktop_dir) cachedDesktopDir = data.desktop_dir;
+    if (inputDir && !inputDir.value.trim()) {
       inputDir.value = data.default_dir || getInstallerFolder('Minecraft_Server');
+    } else if (inputDir && !/[\\/]/.test(inputDir.value)) {
+      // Proposta da selectServerType prima di conoscere il Desktop: un nome senza percorso finiva nella cartella
+      // del programma
+      inputDir.value = getInstallerFolder(inputDir.value.trim());
     }
 
     // Cache version lists
@@ -9272,11 +9184,7 @@ function copyForgeLogs() {
     if (typeof showToast === 'function') showToast(t('msg.nessun_log_copiare'), 'warning');
     return;
   }
-  navigator.clipboard.writeText(terminal.textContent).then(() => {
-    if (typeof showToast === 'function') showToast(t('msg.log_dell_installatore_copiati_negli'), 'success');
-  }).catch(() => {
-    if (typeof showToast === 'function') showToast(t('msg.log_copiati'), 'success');
-  });
+  copyWithToast(terminal.textContent, null, t('msg.log_dell_installatore_copiati_negli'));
 }
 
 async function openInstalledForgeFolder() {
@@ -10157,8 +10065,12 @@ async function deleteInstanceProfile(instanceId, instanceName) {
 let currentFileManagerPath = '';
 let currentFileManagerFiles = [];
 let activeEditingFilePath = '';
+// Server dell'elenco mostrato: il PC rifiuta le operazioni se nel frattempo ne è stato attivato un altro
+let fileManagerInstanceId;
+let fileManagerLoadSeq = 0;
 
 async function loadDirectoryFiles(subpath = '', showToastOnSuccess = false) {
+  const seq = ++fileManagerLoadSeq;
   currentFileManagerPath = subpath || '';
   const tbody = document.getElementById('fm-table-body');
   if (tbody) {
@@ -10166,18 +10078,22 @@ async function loadDirectoryFiles(subpath = '', showToastOnSuccess = false) {
   }
 
   try {
-    const res = await fetch(`/api/files/list?subpath=${encodeURIComponent(currentFileManagerPath)}`);
+    const instanceId = await fetchActiveInstanceId();
+    const res = await fetch(`/api/files/list?subpath=${encodeURIComponent(subpath || '')}`);
     if (!res.ok) {
       const err = await res.json();
       throw new Error(err.detail || `HTTP ${res.status}`);
     }
     const data = await res.json();
+    if (seq !== fileManagerLoadSeq) return;   // nel frattempo si è aperta un'altra cartella
+    fileManagerInstanceId = instanceId;
     currentFileManagerFiles = data.files || [];
 
     renderFileManagerBreadcrumbs(data.breadcrumbs || []);
     renderFileManagerTable(currentFileManagerFiles);
     if (showToastOnSuccess) showToast(t('msg.cartella_aggiornata'), 'info');
   } catch (err) {
+    if (seq !== fileManagerLoadSeq) return;
     if (tbody) {
       tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 30px; color: #e5566f;">${th('tpl.errore', escapeHtml(err.message))}</td></tr>`;
     }
@@ -10215,8 +10131,9 @@ function renderFileManagerTable(files) {
 
   tbody.innerHTML = files.map(f => {
     const isDir = f.is_dir;
-    const isEditable = !isDir && (f.is_text || f.extension === '.txt' || f.extension === '.json' || f.extension === '.properties' || f.extension === '.yml' || f.extension === '.yaml' || f.extension === '.log' || f.extension === '.bat' || f.extension === '.sh' || f.extension === '.toml' || f.extension === '.cfg');
-    const isZip = !isDir && f.extension === '.zip';
+    // Campi di file_manager.list_directory: è il PC a decidere quali file si aprono e quali si estraggono
+    const isEditable = !isDir && f.is_editable;
+    const isZip = !isDir && f.is_zip;
 
     let icon = '<svg class="ui-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
     if (isDir) icon = '<svg class="ui-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M1.5 4.5v8h13v-7H7.2L5.8 4.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
@@ -10236,7 +10153,7 @@ function renderFileManagerTable(files) {
           `}
         </td>
         <td class="font-mono text-muted" style="font-size: 0.8rem;">${isDir ? '--' : (f.size_formatted || '--')}</td>
-        <td class="font-mono text-muted" style="font-size: 0.78rem;">${f.modified_formatted || '--'}</td>
+        <td class="font-mono text-muted" style="font-size: 0.78rem;">${f.modified || '--'}</td>
         <td style="text-align: right;">
           <div class="fm-row-actions">
             ${isEditable ? `
@@ -10340,7 +10257,8 @@ async function promptCreateNewItem(isFolder = false) {
       body: JSON.stringify({
         subpath: currentFileManagerPath,
         name: name.trim(),
-        is_dir: isFolder
+        is_dir: isFolder,
+        instance_id: fileManagerInstanceId
       })
     });
     const data = await res.json();
@@ -10362,7 +10280,7 @@ async function deleteFileManagerItem(subpath, name, isDir) {
     const res = await fetch('/api/files/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subpath })
+      body: JSON.stringify({ subpath, instance_id: fileManagerInstanceId })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || t('msg.errore_eliminazione_2'));
@@ -10381,7 +10299,7 @@ async function promptRenameItem(subpath, oldName) {
     const res = await fetch('/api/files/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subpath, new_name: newName.trim() })
+      body: JSON.stringify({ subpath, new_name: newName.trim(), instance_id: fileManagerInstanceId })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || t('msg.errore_durante_ridenominazione'));
@@ -10401,7 +10319,7 @@ async function unzipArchiveItem(subpath) {
     const res = await fetch('/api/files/unzip', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subpath })
+      body: JSON.stringify({ subpath, instance_id: fileManagerInstanceId })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || t('msg.errore_estrazione_zip'));
@@ -10446,7 +10364,8 @@ async function handleFileManagerUpload(event) {
 
   showToast(t('msg.caricamento_corso_2', file.name), 'info');
   try {
-    const url = `/api/files/upload?path=${encodeURIComponent(currentFileManagerPath)}&filename=${encodeURIComponent(file.name)}`;
+    const url = `/api/files/upload?path=${encodeURIComponent(currentFileManagerPath)}&filename=${encodeURIComponent(file.name)}` +
+      (fileManagerInstanceId ? `&instance_id=${encodeURIComponent(fileManagerInstanceId)}` : '');
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },

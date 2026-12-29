@@ -61,11 +61,25 @@ def get_mod_stem(fname: str) -> str:
         clean = lower
     return clean
 
+def _known_updates() -> dict:
+    """Aggiornamenti già trovati di mod e plugin, per nome del file; solo quelli dei file ancora presenti."""
+    server_dir = get_server_dir_path()
+    active_inst = instance_manager.get_active_instance()
+    eff_loader = active_inst.get("server_type", "")
+    eff_version = active_inst.get("mc_version", "")
+    # Aggiornamenti solo se tipo e versione del server sono noti (altrimenti si proporrebbero mod di un altro loader)
+    upd_data = (modrinth_store.get_cached_or_check_updates(server_dir, loader=eff_loader, mc_version=eff_version, force=False)
+                if server_dir and eff_loader and eff_version else {})
+    return {fn: upd for fn, upd in upd_data.get("updates_by_file", {}).items()
+            if os.path.isfile(os.path.join(server_dir, upd.get("folder") or "mods", fn))}
+
+
 @router.get("/api/mods")
 def api_list_mods(request: Request):
     verify_admin_access(request)
     mods_dir = get_mods_dir()
     if not mods_dir or not os.path.exists(mods_dir):
+        upd_by_file = _known_updates()   # server Paper: niente mods/, ma i plugin possono avere aggiornamenti
         return {
             "status": "success",
             "mods": [],
@@ -73,6 +87,9 @@ def api_list_mods(request: Request):
             "enabled_count": 0,
             "disabled_count": 0,
             "duplicate_count": 0,
+            "has_updates": bool(upd_by_file),
+            "updates_count": len(upd_by_file),
+            "updates_by_file": upd_by_file,
             "total_size_bytes": 0,
             "total_size_formatted": "0 MB",
             "mods_dir": mods_dir,
@@ -153,23 +170,16 @@ def api_list_mods(request: Request):
     else:
         total_size_fmt = f"{total_size_bytes / (1024 * 1024):.1f} MB"
 
-    server_dir = get_server_dir_path()
-    active_inst = instance_manager.get_active_instance()
-    eff_loader = active_inst.get("server_type", "")
-    eff_version = active_inst.get("mc_version", "")
-    # Aggiornamenti solo se tipo e versione del server sono noti (altrimenti si proporrebbero mod di un altro loader)
-    upd_data = (modrinth_store.get_cached_or_check_updates(server_dir, loader=eff_loader, mc_version=eff_version, force=False)
-                if eff_loader and eff_version else {})
-    upd_by_file = upd_data.get("updates_by_file", {})
+    # Tutti insieme, con i plugin: il pannello li usa per il contatore, il filtro "da aggiornare" e "Aggiorna tutte"
+    # (prima mancavano, e riaprendo il pannello restavano nascosti)
+    upd_by_file = _known_updates()
 
-    updates_available_count = 0
     for it in items:
         fn = it["filename"]
         upd = upd_by_file.get(fn)
         if upd:
             it["update_available"] = True
             it["update_info"] = upd
-            updates_available_count += 1
         else:
             it["update_available"] = False
 
@@ -180,8 +190,9 @@ def api_list_mods(request: Request):
         "enabled_count": enabled_count,
         "disabled_count": disabled_count,
         "duplicate_count": duplicate_count,
-        "has_updates": updates_available_count > 0,
-        "updates_count": updates_available_count,
+        "has_updates": bool(upd_by_file),
+        "updates_count": len(upd_by_file),
+        "updates_by_file": upd_by_file,
         "total_size_bytes": total_size_bytes,
         "total_size_formatted": total_size_fmt,
         "mods_dir": mods_dir,

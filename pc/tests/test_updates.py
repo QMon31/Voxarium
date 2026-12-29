@@ -1,5 +1,6 @@
 """Controlli sull'aggiornamento automatico: PC Remoti (Launcher), annuncio dell'app (/api/app/version)."""
 
+import ast
 import os
 import re
 import sys
@@ -124,7 +125,7 @@ class IconTest(unittest.TestCase):
 
 
 class SilentInstallTest(unittest.TestCase):
-    """winget installa senza domande (--silent) e riconosce la versione installata da "App installate"."""
+    """--silent installa senza domande; "App installate" mostra la versione vera."""
 
     def test_silent_switch_and_real_version(self):
         src = _read("Installer.cs")
@@ -134,13 +135,14 @@ class SilentInstallTest(unittest.TestCase):
         self.assertIn("!Program.IsSilentMode && !(Program.IsUpdateMode", src)   # niente richiesta di amministratore
         self.assertIn("Program.IsSilentMode && !Program.IsUpdateMode) chkLaunchNow.Checked = false", src)
 
-    def test_winget_manifest_matches_installer(self):
-        sys.path.insert(0, ROOT)
-        import make_winget_manifest as m
-        self.assertEqual(m.IDENTIFIER, "QMon31.Voxarium")
-        src = _read("make_winget_manifest.py")
-        self.assertIn("Silent: --silent", src)
-        self.assertIn("ProductCode: ControlloServerMinecraft", src)
+    def test_build_lists_name_only_existing_files(self):
+        """Gli elenchi di build_deploy.py e create_package.py contenevano file tolti da tempo, saltati in silenzio."""
+        for script, names in (("build_deploy.py", ("FILES_TO_SYNC", "DEV_ONLY_FILES")), ("create_package.py", ("py_files", "root_files"))):
+            for node in ast.parse(_read(script)).body:
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in names:
+                    for item in node.value.elts:
+                        if isinstance(item, ast.Constant) and not item.value.endswith(".exe"):
+                            self.assertTrue(os.path.isfile(os.path.join(ROOT, item.value)), f"{script}: {item.value}")
 
 
 class AppVersionFallbackTest(unittest.TestCase):

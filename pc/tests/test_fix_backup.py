@@ -492,11 +492,11 @@ class SaveOnTheRightServerTest(_Base):
         from routes import files as fr
         self.w("a.txt", b"1")
 
-        def save(**kw):
-            return fr.api_files_save(SimpleNamespace(path="a.txt", subpath=None, content="2", **kw), None)
+        def save(instance_id=None):
+            return fr.api_files_save(SimpleNamespace(path="a.txt", subpath=None, content="2", instance_id=instance_id), None)
         with mock.patch.object(fr, "verify_admin_access"), mock.patch.object(fr.backup_mgr, "is_running", False), \
                 mock.patch.object(fr, "get_server_dir_path", return_value=self.server), \
-                mock.patch.object(fr.instance_manager, "get_active_instance", return_value={"id": "b"}):
+                mock.patch.object(instance_manager, "get_active_instance", return_value={"id": "b"}):
             with self.assertRaises(HTTPException) as ctx:
                 save(instance_id="a")
             self.assertEqual((ctx.exception.status_code, ctx.exception.detail),

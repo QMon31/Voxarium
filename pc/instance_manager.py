@@ -3,7 +3,7 @@ import json
 import uuid
 from typing import List, Dict, Any
 
-from platform_utils import is_java_line, read_json_with_backup, write_json_atomic
+from platform_utils import CONFIG_NOT_SAVED_MSG, is_java_line, read_json_with_backup, read_text_keep_encoding, write_json_atomic
 
 INSTANCES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instances.json")
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -190,6 +190,7 @@ def switch_instance(instance_id: str, manager=None) -> Dict[str, Any]:
         }
 
     instances = load_instances_data()
+    was_active = [bool(inst.get("is_active")) for inst in instances]
     target = None
     for inst in instances:
         if inst.get("id") == instance_id:
@@ -201,7 +202,9 @@ def switch_instance(instance_id: str, manager=None) -> Dict[str, Any]:
     if not target:
         return {"success": False, "error": f"Istanza con ID '{instance_id}' non trovata."}
 
-    save_instances_data(instances)
+    # Prima, se instances.json non si scriveva (disco pieno), risultava riuscito e al ricaricamento tornava tutto com'era
+    if not save_instances_data(instances):
+        return {"success": False, "error": CONFIG_NOT_SAVED_MSG}
 
     # Sync to config.json
     try:
@@ -216,13 +219,25 @@ def switch_instance(instance_id: str, manager=None) -> Dict[str, Any]:
         new_dir = os.path.normcase(os.path.abspath(target["server_dir"])) if target.get("server_dir") else ""
         if manager and old_dir != new_dir:
             _forget_crash(manager)
+        before = {k: cfg.get(k) for k in ("server_dir", "server_run_bat", "server_command", "server_port")}
         cfg["server_dir"] = target.get("server_dir", cfg.get("server_dir"))
         cfg["server_run_bat"] = target.get("server_run_bat", cfg.get("server_run_bat"))
         cfg["server_command"] = target.get("server_command", cfg.get("server_command"))
         cfg["server_port"] = target.get("server_port", cfg.get("server_port"))
 
         if manager:
-            manager.save_config()
+            if manager.save_config() is False:
+                # config.json non scritto: si torna al server di prima, altrimenti al riavvio l'elenco e la
+                # configurazione indicavano due server diversi
+                for k, v in before.items():
+                    if v is None:
+                        cfg.pop(k, None)
+                    else:
+                        cfg[k] = v
+                for inst, active in zip(instances, was_active):
+                    inst["is_active"] = active
+                save_instances_data(instances)
+                return {"success": False, "error": CONFIG_NOT_SAVED_MSG}
         else:
             write_json_atomic(CONFIG_FILE, cfg, keep_backup=True)
     except Exception as e:
@@ -276,12 +291,15 @@ def add_instance(name: str, server_dir: str, server_run_bat: str = "", server_co
                     "error": "Il server corrente è ONLINE. Spegni il server attivo prima di cambiare istanza."}
 
     instances.insert(pos, new_inst)
-    save_instances_data(instances)
+    if not save_instances_data(instances):
+        return {"success": False, "error": CONFIG_NOT_SAVED_MSG}
 
     if new_inst["is_active"]:
         # Anche per la cartella del server attivo aggiunta di nuovo: prima cambiava solo instances.json e il server
         # continuava con porta e avvio di config.json fino al cambio di server successivo
-        switch_instance(inst_id, manager=manager)
+        switched = switch_instance(inst_id, manager=manager)
+        if switched.get("error") == CONFIG_NOT_SAVED_MSG:   # non il rifiuto a server acceso: lì config.json non serve
+            return switched
 
     return {"success": True, "instance": new_inst, "instances": instances}
 
@@ -315,11 +333,14 @@ def update_instance(instance_id: str, updates: Dict[str, Any], manager=None) -> 
             else:
                 target[k] = updates[k]
 
-    save_instances_data(instances)
+    if not save_instances_data(instances):
+        return {"success": False, "error": CONFIG_NOT_SAVED_MSG}
 
     if target.get("is_active"):
         # Resync config.json if active
-        switch_instance(instance_id, manager=manager)
+        switched = switch_instance(instance_id, manager=manager)
+        if switched.get("error") == CONFIG_NOT_SAVED_MSG:   # non il rifiuto a server acceso: lì config.json non serve
+            return switched
 
     return {"success": True, "instance": target, "instances": instances}
 
@@ -342,7 +363,8 @@ def delete_instance(instance_id: str) -> Dict[str, Any]:
         return {"success": False, "error": "Impossibile eliminare l'unica istanza configurata."}
 
     instances = [i for i in instances if i.get("id") != instance_id]
-    save_instances_data(instances)
+    if not save_instances_data(instances):
+        return {"success": False, "error": CONFIG_NOT_SAVED_MSG}
     return {"success": True, "instances": instances}
 
 
@@ -410,21 +432,21 @@ def detect_server_details(folder_path: str) -> Dict[str, Any]:
     if os.path.isfile(props_path):
         key_findings.append("server.properties")
         try:
-            with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        k, v = line.split("=", 1)
-                        k, v = k.strip(), v.strip()
-                        if k == "server-port":
-                            try:
-                                detected_port = int(v)
-                            except Exception:
-                                pass
-                        elif k == "motd":
-                            motd = v
-                        elif k == "level-name":
-                            level_name = v
+            # Nella codifica del file: un MOTD scritto con quella di Windows diventava un nome senza lettere accentate
+            for line in read_text_keep_encoding(props_path)[0].splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "server-port":
+                        try:
+                            detected_port = int(v)
+                        except Exception:
+                            pass
+                    elif k == "motd":
+                        motd = v
+                    elif k == "level-name":
+                        level_name = v
         except Exception:
             pass
 
@@ -463,15 +485,19 @@ def detect_server_details(folder_path: str) -> Dict[str, Any]:
 
     # 3. Detect Loader & Minecraft Version from library structures
     # NeoForge
-    neoforge_lib = os.path.join(norm_dir, "libraries", "net", "neoforged", "neoforge")
-    if os.path.isdir(neoforge_lib):
+    neoforged_dir = os.path.join(norm_dir, "libraries", "net", "neoforged")
+    neoforge_lib = os.path.join(neoforged_dir, "neoforge")
+    neoforge_1201_lib = os.path.join(neoforged_dir, "forge")   # NeoForge per la 1.20.1: "1.20.1-47.1.106", come Forge
+    if os.path.isdir(neoforge_lib) or os.path.isdir(neoforge_1201_lib):
         detected_type = "neoforge"
         key_findings.append("Librerie NeoForge")
         try:
-            sub = _version_dirs(neoforge_lib)
+            # Il numero di NeoForge non è quello di Minecraft: prima un server 1.21.1 risultava "21.1.77"
+            sub = {v: neoforge_to_mc_version(v) for v in (_version_dirs(neoforge_lib) if os.path.isdir(neoforge_lib) else [])}
+            if os.path.isdir(neoforge_1201_lib):
+                sub.update({v: v.split("-")[0] for v in _version_dirs(neoforge_1201_lib)})
             if sub:
-                # Il numero di NeoForge non è quello di Minecraft: prima un server 1.21.1 risultava "21.1.77"
-                mc = neoforge_to_mc_version(_pick_version(sub, script_text))
+                mc = sub[_pick_version(list(sub), script_text)]
                 if mc:
                     detected_version = mc
                     confidence = "high"
@@ -501,6 +527,15 @@ def detect_server_details(folder_path: str) -> Dict[str, Any]:
     if os.path.isfile(fabric_jar) or os.path.isdir(fabric_lib) or os.path.isdir(fabric_dir):
         detected_type = "fabric"
         key_findings.append("Fabric Loader")
+        # Il jar di avvio di Fabric dice per quale versione di Minecraft è fatto (game-version=26.1.2)
+        try:
+            with zipfile.ZipFile(fabric_jar, "r") as z:
+                m = re.search(r"^game-version=(\S+)", z.read("install.properties").decode("utf-8", errors="ignore"), re.MULTILINE)
+                if m:
+                    detected_version = m.group(1)
+                    confidence = "high"
+        except Exception:
+            pass
         # Try reading fabric-server-launcher.properties
         fl_prop = os.path.join(norm_dir, "fabric-server-launcher.properties")
         if os.path.isfile(fl_prop):
@@ -561,7 +596,9 @@ def detect_server_details(folder_path: str) -> Dict[str, Any]:
                     with zipfile.ZipFile(jar_path, "r") as z:
                         if "version.json" in z.namelist():
                             v_data = json.loads(z.read("version.json").decode("utf-8", errors="ignore"))
-                            if "id" in v_data:
+                            # L'installer di Forge/NeoForge ha il nome del suo profilo ("1.20.1-forge-47.1.106"), non la
+                            # versione di Minecraft
+                            if "id" in v_data and not re.search(r"forge|fabric|quilt", str(v_data["id"]), re.IGNORECASE):
                                 detected_version = str(v_data["id"])
                                 if not detected_type:
                                     detected_type = "vanilla"
@@ -580,9 +617,12 @@ def detect_server_details(folder_path: str) -> Dict[str, Any]:
                     for idx, line in enumerate(lf):
                         if idx > 40:
                             break
-                        m = re.search(r"(?:version|Minecraft)\s+([12]\.\d+(?:\.\d+)?)", line, re.IGNORECASE)
+                        # Dopo "Minecraft" anche le versioni per anni (26.1.2); dopo il solo "version" no: sarebbe quella
+                        # di Java o di una libreria
+                        m = re.search(r"Minecraft(?:\s+server\s+version)?\s+(\d{1,2}\.\d+(?:\.\d+)?)"
+                                      r"|version\s+([12]\.\d+(?:\.\d+)?)", line, re.IGNORECASE)
                         if m:
-                            detected_version = m.group(1)
+                            detected_version = m.group(1) or m.group(2)
                             confidence = "high"
                             key_findings.append("Log di avvio recente")
                             break

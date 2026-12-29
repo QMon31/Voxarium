@@ -157,6 +157,9 @@ def folder_has_world(target_dir: str) -> bool:
     return False
 
 
+TARGET_DIR_NOT_ABSOLUTE_MSG = "Scrivi il percorso completo della cartella in cui installare il server."
+
+
 class ForgeServerInstaller:
     """Multi-type server installer: Forge, NeoForge, Fabric, Paper and Vanilla."""
     def __init__(self, config_path: str = "config.json"):
@@ -362,6 +365,9 @@ class ForgeServerInstaller:
                 data = json.loads(resp.read().decode("utf-8"))
                 manifest_versions = data.get("versions", [])
                 
+                # Ordine di uscita: con quello dei numeri le snapshot settimanali (13w41a) finivano prima della 1.21.11
+                manifest_versions = sorted(manifest_versions, key=lambda v: v.get("releaseTime") or "", reverse=True)
+
                 v_list = []
                 found_ids = set()
                 
@@ -406,8 +412,6 @@ class ForgeServerInstaller:
                         "url": v.get("url"),
                         "recommended": rec
                     })
-
-                v_list.sort(key=lambda item: parse_mc_version(item["mc"]), reverse=True)
 
                 if v_list:
                     self._cached_vanilla_versions = v_list
@@ -507,9 +511,8 @@ class ForgeServerInstaller:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 
-                # Sort all versions descending
+                # L'elenco arriva già dalla più recente: riordinandolo per numero le snapshot settimanali finivano in cima
                 raw_versions = [v for v in data if v.get("version")]
-                raw_versions.sort(key=lambda v: parse_mc_version(v.get("version", "")), reverse=True)
 
                 v_list = []
                 for item in raw_versions:
@@ -837,6 +840,10 @@ class ForgeServerInstaller:
         port: int = 32769,
         server_manager=None
     ) -> bool:
+        # Un nome senza percorso finirebbe nella cartella del programma
+        target_dir = (target_dir or "").strip()
+        if not os.path.isabs(target_dir):
+            raise ValueError(TARGET_DIR_NOT_ABSOLUTE_MSG)
         with self.lock:
             if self.status in ["downloading", "installing", "configuring", "extracting"]:
                 return False
@@ -1064,13 +1071,10 @@ class ForgeServerInstaller:
         except Exception as e:
             self._append_log(f"[INFO] Avviso recupero build PaperMC API: {e}")
 
-        # Fallback download URLs if Fill v3 API couldn't be reached
         if not server_jar_url:
-            if build_id:
-                server_jar_url = f"https://fill.papermc.io/v3/projects/paper/versions/{mc_version}/builds/{build_id}/downloads/paper-{mc_version}-{build_id}.jar"
-            else:
-                server_jar_url = f"https://fill.papermc.io/v3/projects/paper/versions/{mc_version}/builds/latest/downloads/paper-{mc_version}.jar"
-            self._append_log(f"[INFO] Utilizzo URL fallback per Paper {mc_version}.")
+            # Prima si provava un indirizzo inventato, che finiva sempre in "HTTP Error 404"
+            raise RuntimeError(f"Nessun file di Paper trovato per Minecraft {mc_version} (o PaperMC non raggiungibile): "
+                               "controlla la connessione e riprova.")
 
         # Step 3: Download paper.jar
         with self.lock:
@@ -1682,7 +1686,7 @@ class ForgeServerInstaller:
         try:
             import instance_manager
             inst_name = f"Server {self.server_type.capitalize()} {self.selected_mc_version or '1.20.1'}"
-            instance_manager.add_instance(
+            res = instance_manager.add_instance(
                 name=inst_name,
                 server_dir=target_dir,
                 server_run_bat=run_bat_path,
@@ -1693,7 +1697,10 @@ class ForgeServerInstaller:
                 set_active=not server_busy,
                 manager=server_manager
             )
-            self._append_log(f"[OK] Istanza '{inst_name}' registrata con successo nel Gestore Multi-Server.")
+            if res.get("success"):
+                self._append_log(f"[OK] Istanza '{inst_name}' registrata con successo nel Gestore Multi-Server.")
+            else:
+                self._append_log(f"[AVVISO] Server non aggiunto all'elenco dei server: {res.get('error')}")
         except Exception as ex_inst:
             self._append_log(f"Notice instance registration: {ex_inst}")
 

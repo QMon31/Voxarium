@@ -4,6 +4,7 @@ from fastapi import Request
 import instance_manager
 import os
 from fastapi import APIRouter
+from platform_utils import CONFIG_NOT_SAVED_MSG
 
 from app import (
     AddInstanceRequest, DeleteInstanceRequest, DetectInstanceRequest, SwitchInstanceRequest, UpdateInstanceRequest, backup_mgr, is_safe_server_path, manager,
@@ -11,6 +12,19 @@ from app import (
 )
 
 router = APIRouter()
+
+
+def _raise_error(res: dict, status_code: int = 400):
+    """Errore di instance_manager; 507 (disco pieno) se l'elenco dei server non si è potuto scrivere, come nelle altre
+    impostazioni: pannello e app lo mostrano in modo diverso."""
+    error = res.get("error")
+    raise HTTPException(status_code=507 if error == CONFIG_NOT_SAVED_MSG else status_code, detail=error)
+
+
+def _is_active_dir(server_dir: str) -> bool:
+    active = (manager.config.get("server_dir") or "").strip()
+    return bool(active and server_dir.strip()) and (os.path.normcase(os.path.abspath(active))
+                                                    == os.path.normcase(os.path.abspath(server_dir.strip())))
 
 
 # =========================================================
@@ -41,7 +55,7 @@ def api_switch_instance(req: SwitchInstanceRequest, request: Request):
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     res = instance_manager.switch_instance(req.instance_id, manager=manager)
     if not res.get("success"):
-        raise HTTPException(status_code=409, detail=res.get("error", "Impossibile cambiare istanza"))
+        _raise_error({"error": res.get("error") or "Impossibile cambiare istanza"}, 409)
     try:
         backup_mgr.server_dir = manager.config.get("server_dir", "")
     except Exception:
@@ -93,7 +107,8 @@ def api_add_instance(req: AddInstanceRequest, request: Request):
             server_run_bat = server_run_bat or detected.get("server_run_bat")
             server_command = server_command or detected.get("server_command")
 
-    if req.set_active and backup_mgr.is_running:
+    # Anche per la cartella del server attivo aggiunta di nuovo: la porta si scriveva durante il ripristino
+    if backup_mgr.is_running and (req.set_active or _is_active_dir(req.server_dir)):
         raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
     eff_port = server_port if server_port is not None else 25565
     port_error = minecraft_port_error(eff_port)
@@ -112,7 +127,7 @@ def api_add_instance(req: AddInstanceRequest, request: Request):
         manager=manager
     )
     if not res.get("success"):
-        raise HTTPException(status_code=400, detail=res.get("error"))
+        _raise_error(res)
     if (res.get("instance") or {}).get("is_active"):
         try:
             backup_mgr.server_dir = manager.config.get("server_dir", "")
@@ -160,7 +175,7 @@ def api_update_instance(req: UpdateInstanceRequest, request: Request):
         updates["mc_version"] = updates.pop("version")
     if "server_dir" in updates and not is_safe_server_path(updates["server_dir"]):
         raise HTTPException(status_code=400, detail="Percorso cartella non consentito.")
-    if "server_dir" in updates and backup_mgr.is_running:
+    if ("server_dir" in updates or "server_port" in updates) and backup_mgr.is_running:
         active = instance_manager.get_active_instance()
         if active and active.get("id") == req.instance_id:
             raise HTTPException(status_code=409, detail="Attendi la fine del backup o del ripristino in corso.")
@@ -170,7 +185,7 @@ def api_update_instance(req: UpdateInstanceRequest, request: Request):
             raise HTTPException(status_code=400, detail=port_error)
     res = instance_manager.update_instance(req.instance_id, updates, manager=manager)
     if not res.get("success"):
-        raise HTTPException(status_code=400, detail=res.get("error"))
+        _raise_error(res)
     if "server_dir" in updates:
         try:
             backup_mgr.server_dir = manager.config.get("server_dir", "")
@@ -190,5 +205,5 @@ def api_delete_instance(req: DeleteInstanceRequest, request: Request):
     verify_admin_access(request)
     res = instance_manager.delete_instance(req.instance_id)
     if not res.get("success"):
-        raise HTTPException(status_code=400, detail=res.get("error"))
+        _raise_error(res)
     return {"status": "success", **res}

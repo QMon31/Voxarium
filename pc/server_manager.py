@@ -107,10 +107,9 @@ def read_world_spawn_dimension(server_dir: str) -> str:
         level = "world"
         props = os.path.join(server_dir, "server.properties")
         if os.path.isfile(props):
-            with open(props, encoding="utf-8", errors="ignore") as pf:
-                for line in pf:
-                    if line.startswith("level-name="):
-                        level = line.split("=", 1)[1].strip() or "world"
+            for line in read_text_keep_encoding(props)[0].splitlines():
+                if line.startswith("level-name="):
+                    level = line.split("=", 1)[1].strip() or "world"
         with gzip.open(os.path.join(server_dir, level, "level.dat"), "rb") as f:
             root_type = f.read(1)[0]
             f.read(int.from_bytes(f.read(2), "big"))
@@ -130,10 +129,9 @@ def read_world_spawn(server_dir: str) -> Optional[Tuple[int, int, int]]:
         level = "world"
         props = os.path.join(server_dir, "server.properties")
         if os.path.isfile(props):
-            with open(props, encoding="utf-8", errors="ignore") as pf:
-                for line in pf:
-                    if line.startswith("level-name="):
-                        level = line.split("=", 1)[1].strip() or "world"
+            for line in read_text_keep_encoding(props)[0].splitlines():
+                if line.startswith("level-name="):
+                    level = line.split("=", 1)[1].strip() or "world"
         with gzip.open(os.path.join(server_dir, level, "level.dat"), "rb") as f:
             root_type = f.read(1)[0]
             f.read(int.from_bytes(f.read(2), "big"))
@@ -155,6 +153,8 @@ JAVA_NOT_FOUND_MSG = ("Java non trovata sul PC: installa la versione richiesta d
                       "e riprova, senza riaprire il programma.")
 
 ECO_SLEEP_ENDED_MSG = "Server in pausa fermato: resta spento e non si avvierà da solo finché non lo avvii tu."
+RAM_IN_VARIABLE_MSG = ("RAM non cambiata: in run.bat il valore di -Xmx è scritto dentro una variabile insieme a -jar. "
+                       "Modificalo lì dalla sezione File.")
 RESTART_ALREADY_MSG = "Riavvio già in corso."
 STOP_NOT_SENT_MSG = ("Arresto annullato: il comando stop non è arrivato a Minecraft ({0}). Il server resta acceso: "
                      "chiudilo dalla sua finestra oppure usa l'arresto forzato.")
@@ -163,6 +163,17 @@ RCON_NO_REPLY_MSG = "Comando inviato, ma Minecraft non ha ancora risposto: non r
 
 # Avvisi in chat prima del riavvio programmato: segno in warning_sent_flags -> secondi mancanti
 RESTART_WARNING_SECONDS = {"w15m": 900, "w10m": 600, "w5m": 300, "w2m": 120, "w1m": 60, "w30s": 30}
+RESTART_WARNING_TEXTS = {
+    "w15m": "say §e[Server] Riavvio programmato per ottimizzare le risorse del PC tra 15 minuti!",
+    "w10m": "say §e[Server] Riavvio programmato tra 10 minuti!",
+    "w5m": "say §6[Server] ATTENZIONE: Riavvio programmato tra 5 minuti!",
+    "w2m": "say §c[Server] ATTENZIONE: Riavvio programmato tra 2 minuti! Mettetevi al sicuro!",
+    "w1m": "say §c[Server] Riavvio tra 60 secondi! Salvataggio mondo imminente!",
+    "w30s": "say §c[Server] Riavvio tra 30 secondi...",
+}
+# Al massimo questi secondi tolti al timer in un giro: dopo una sospensione del PC il conto riprende da dov'era, invece di
+# riavviare subito il server senza avvisi
+MAX_TICK_SECONDS = 10
 
 
 class ServerManager:
@@ -256,6 +267,7 @@ class ServerManager:
         self.intentional_stop: bool = False
         self._mc_stop_seen = self._mc_crash_seen = False   # dal registro di Minecraft (vedi _RE_MC_STOPPING)
         self._mc_stop_asked = False
+        self._pvp_tried = False   # PvP in attesa già mandato a questo processo (vedi _start_pending_pvp)
         # Cambia a ogni avvio e a ogni arresto forzato: un arresto ancora in corso capisce che il server che stava
         # spegnendo non c'è più e non tocca quello nuovo (_graceful_stop_worker)
         self._run_id = 0
@@ -596,6 +608,7 @@ class ServerManager:
     def _attach_running_process(self, proc: psutil.Process):
         with self.lock:
             self._mc_stop_seen = self._mc_crash_seen = self._mc_stop_asked = False
+            self._pvp_tried = False
             if self.psutil_proc is not None and self.psutil_proc.pid != proc.pid:
                 self._run_id += 1   # un altro processo: un arresto in corso riguardava quello di prima
             self._forget_heap()
@@ -721,7 +734,7 @@ class ServerManager:
             except Exception:
                 pass
 
-    def send_push_notification(self, title: str, message: str, priority: str = "urgent", tags: str = "warning", click_url: Optional[str] = None, local_url: Optional[str] = None):
+    def send_push_notification(self, title: str, message: str, priority: str = "urgent", tags: str = "warning", click_url: Optional[str] = None):
         """Sends an instant push-to-wake notification to the user's phone via ntfy gateway (0% battery consumption)."""
         topic = self.config.get("push_topic", "")
         if not topic:
@@ -821,8 +834,7 @@ class ServerManager:
             message=message,
             priority="min",
             tags="network_sync,silent",
-            click_url=remote_url,
-            local_url=local_url
+            click_url=remote_url
         )
 
     def get_current_tps(self) -> float:
@@ -835,18 +847,43 @@ class ServerManager:
                 self.current_tps = min(20.0, round(self.current_tps + 0.5, 1))
         return round(self.current_tps, 1)
 
+    @staticmethod
+    def _properties_lines(path: str) -> List[str]:
+        """Righe di server.properties nella codifica del file (UTF-8 o Windows): prima un file salvato da un vecchio
+        editor di Windows perdeva le lettere accentate (motd) a ogni salvataggio, cambio di porta o attivazione di RCON."""
+        try:
+            text = read_text_keep_encoding(path)[0]
+        except ValueError:
+            # Né UTF-8 né Windows: i byte non validi si tengono così come sono (vedi _write_properties_text)
+            with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
+        return text.removesuffix("\n").split("\n") if text else []
+
+    @staticmethod
+    def _write_properties_text(path: str, text: str):
+        """Mai un server.properties a metà: Minecraft lo rigenererebbe con i valori predefiniti (porta, mondo...)."""
+        try:
+            write_bytes_atomic(path, encode_like(path, text))
+        except UnicodeEncodeError:
+            write_text_atomic(path, text)   # byte non validi letti da _properties_lines
+
+    @classmethod
+    def _parse_properties(cls, path: str) -> Dict[str, str]:
+        props: Dict[str, str] = {}
+        for line in cls._properties_lines(path):
+            s = line.encode("utf-8", "ignore").decode("utf-8").strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                props[k.strip()] = v.strip()
+        return props
+
     def get_server_properties(self) -> Dict[str, Any]:
         server_dir = (self.config.get("server_dir") or "").strip()
         props_path = os.path.join(server_dir, "server.properties") if server_dir else ""
         props = {}
         if props_path and os.path.isfile(props_path):
             try:
-                with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        s = line.strip()
-                        if s and not s.startswith("#") and "=" in s:
-                            k, v = s.split("=", 1)
-                            props[k.strip()] = v.strip()
+                props = self._parse_properties(props_path)
             except Exception as e:
                 self.add_log(f"[Pannello/ERRORE] Lettura server.properties: {e}")
         return props
@@ -873,9 +910,7 @@ class ServerManager:
             except Exception as e:
                 self.add_log(f"[Pannello/WARN] Copia di sicurezza server.properties.bak non creata: {e}")
 
-            lines = []
-            with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
+            lines = [l + "\n" for l in self._properties_lines(props_path)]
 
             existing_keys = set()
             new_lines = []
@@ -897,7 +932,7 @@ class ServerManager:
                 if k not in existing_keys:
                     new_lines.append(f"{k}={v}\n")
 
-            write_text_atomic(props_path, "".join(new_lines))
+            self._write_properties_text(props_path, "".join(new_lines))
 
             self.add_log("[Pannello] Impostazioni di server.properties salvate con successo (creato backup server.properties.bak).")
             return {
@@ -937,24 +972,22 @@ class ServerManager:
         except (TypeError, ValueError):
             return 25565  # valore non numerico in config.json
 
-    @staticmethod
-    def write_properties(server_dir: str, values: Dict[str, str]) -> bool:
+    @classmethod
+    def write_properties(cls, server_dir: str, values: Dict[str, str]) -> bool:
         """Scrive le chiavi indicate in server.properties lasciando invariato il resto. False senza cartella."""
         props_path = os.path.join(server_dir, "server.properties") if server_dir else ""
         if not props_path or not os.path.isdir(server_dir):
             return False
         lines: List[str] = []
         if os.path.isfile(props_path):
-            with open(props_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.read().splitlines()
+            lines = cls._properties_lines(props_path)
         pending = dict(values)
         for i, l in enumerate(lines):
             key = l.split("=", 1)[0].strip()
             if not l.lstrip().startswith("#") and "=" in l and key in pending:
                 lines[i] = f"{key}={pending.pop(key)}"
         lines.extend(f"{k}={v}" for k, v in pending.items())
-        # Mai un server.properties a metà: Minecraft lo rigenererebbe con i valori predefiniti (porta, mondo...)
-        write_text_atomic(props_path, "\n".join(lines) + "\n")
+        cls._write_properties_text(props_path, "\n".join(lines) + "\n")
         return True
 
     @classmethod
@@ -966,12 +999,7 @@ class ServerManager:
         props: Dict[str, str] = {}
         server_dir = self.config.get("server_dir", "")
         try:
-            with open(os.path.join(server_dir, "server.properties"), "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    s = line.strip()
-                    if s and not s.startswith("#") and "=" in s:
-                        k, v = s.split("=", 1)
-                        props[k.strip()] = v.strip()
+            props = self._parse_properties(os.path.join(server_dir, "server.properties"))
         except Exception:
             pass
         return props
@@ -1067,6 +1095,25 @@ class ServerManager:
                 return c_bat
         return ""
 
+    @staticmethod
+    def _script_lines(text: str, windows: bool) -> List[Tuple[str, int, int]]:
+        """Righe dello script di avvio come le legge il sistema, con la prima e l'ultima riga del file: un comando java
+        può continuare su più righe (^ in fondo in run.bat, \\ in run.sh). Prima a Java arrivava solo la prima riga."""
+        mark = "^" if windows else "\\"
+        lines = text.splitlines()
+        out = []
+        i = 0
+        while i < len(lines):
+            first, line = i, lines[i]
+            comment = line.strip().lower().lstrip("@").startswith(("rem ", "::", "#"))
+            # Un numero pari di segni in fondo è il segno stesso, non una riga che continua
+            while not comment and (len(line) - len(line.rstrip(mark))) % 2 and i + 1 < len(lines):
+                i += 1
+                line = line[:-1] + lines[i]
+            out.append((line, first, i))
+            i += 1
+        return out
+
     def get_launch_command(self) -> List[str]:
         server_dir = self.config.get("server_dir", "")
         run_bat = self.config.get("server_run_bat", os.path.join(server_dir, LAUNCH_SCRIPT))
@@ -1080,15 +1127,18 @@ class ServerManager:
                 variables: Dict[str, str] = {}
                 # Nella codifica del file: prima si leggeva come UTF-8 scartando le lettere accentate di un run.bat
                 # salvato nella codifica di Windows (il percorso arrivava a Java sbagliato)
-                for line in read_script_text(c_bat)[0].splitlines():
+                for line, _, _ in self._script_lines(read_script_text(c_bat)[0], windows):
                     s = line.strip()
                     var = script_variable(s, windows)
                     if var:
-                        variables[var[0]] = var[1]
+                        # "set OPTS=-Xmx%RAM%": cmd sostituisce %RAM% già qui. Con una variabile che non si conosce il
+                        # segno \0 fa eseguire lo script, ma solo se la riga java usa questa
+                        value = expand_script_variables(var[1], variables, windows)
+                        variables[var[0]] = "\0" if value is None else value
                     elif is_java_line(s):
                         # "set RAM=6G" e poi "java -Xmx%RAM% ...": prima a Java arrivava "-Xmx%RAM%"
                         expanded = expand_script_variables(s, variables, windows)
-                        if expanded is None:
+                        if expanded is None or "\0" in expanded:
                             break   # variabile che si conosce solo eseguendo lo script: lo esegue cmd
                         return split_java_line(expanded, server_dir)
             except Exception:
@@ -1158,6 +1208,7 @@ class ServerManager:
             self._run_id += 1
             self._forget_heap()
             self._mc_stop_seen = self._mc_crash_seen = self._mc_stop_asked = False
+            self._pvp_tried = False
             self.scheduled_restart_in_progress = False
             self.state = "STARTING"
             self.start_time = time.time()
@@ -1268,6 +1319,16 @@ class ServerManager:
         """PvP scelto dal pannello per il server attivo: {"value": "true"/"false", "pending": da applicare}, {} se mai
         scelto. Per cartella del server: prima, cambiando server, la scelta fatta per uno finiva sull'altro."""
         return (self.config.get("pvp_by_server") or {}).get(self._pvp_key()) or {}
+
+    def _start_pending_pvp(self):
+        """Server acceso: manda il PvP scelto a server spento, una volta per processo. Anche dal ping: prima, con il
+        server avviato fuori dal pannello o già acceso all'apertura, la scelta restava in attesa e il PvP non cambiava."""
+        with self.lock:
+            if self._pvp_tried or not (self.process or self.psutil_proc) or \
+                    not self.pvp_choice().get("pending") or not self.pvp_is_gamerule():
+                return
+            self._pvp_tried = True
+        threading.Thread(target=self._apply_pending_pvp, daemon=True).start()
 
     def _apply_pending_pvp(self):
         """Server appena acceso: PvP scelto a server spento (sui server 1.21.9+)."""
@@ -1394,7 +1455,8 @@ class ServerManager:
     def stop_server(self, force: bool = False, reason: str = "Chiusura manuale da pannello") -> Dict[str, Any]:
         with self.lock:
             # Arresto chiesto durante un riavvio: il riavvio si annulla (prima il server si riaccendeva lo stesso)
-            restart_was_pending = self.scheduled_restart_in_progress or self.state == "RESTARTING"
+            restart_was_pending = self.scheduled_restart_in_progress or self.state == "RESTARTING" or \
+                (self.state == "CRASHED" and self.crash_countdown > 0)
             self.scheduled_restart_in_progress = False
             # Arresta con il server in pausa (Modalità Eco): il custode si toglie e il server resta spento davvero.
             # Non con "Esci" dal Launcher: alla riapertura del programma (es. dopo un riavvio del PC) la pausa riprende
@@ -1408,6 +1470,7 @@ class ServerManager:
                     is_psutil_running = True
                 else:
                     self.state = "STOPPED"
+                    self.crash_countdown = 0   # prima il pannello restava su "riavvio automatico tra N secondi"
                     if restart_was_pending:
                         self.intentional_stop = True
                         self.add_log("[Pannello] Riavvio annullato: il server resta spento.")
@@ -1434,6 +1497,9 @@ class ServerManager:
                     self._run_id += 1   # un arresto normale ancora in corso si ferma qui
                     self.process = None
                     self.psutil_proc = None
+                    # Con un server riagganciato non lo fa nessun altro: i giocatori restavano nell'elenco
+                    self.players.clear()
+                    self.server_info["online"] = False
                     self.add_log("[Pannello] Processo terminato forzatamente con successo.")
                     return {"status": "success", "message": "Server arrestato forzatamente!"}
                 except Exception as e:
@@ -1882,8 +1948,7 @@ class ServerManager:
             if self.state not in ("ONLINE", "STOPPING", "RESTARTING"):
                 self.state = "ONLINE"
                 self.add_log("[Pannello] SERVER MINECRAFT COMPLETAMENTE ONLINE E PRONTO!")
-                if self.pvp_choice().get("pending"):
-                    threading.Thread(target=self._apply_pending_pvp, daemon=True).start()
+                self._start_pending_pvp()
 
         # 2. Player Join Detection
         join_match = self._RE_PLAYER_JOIN.search(line)
@@ -2048,8 +2113,8 @@ class ServerManager:
             return
 
         exit_code = proc.wait()
-        if exit_code == 0 and reader is not None and not self.intentional_stop:
-            # Le ultime righe della console (rapporto di crash) devono essere già lette. Fuori dal lucchetto, che
+        if reader is not None and not self.intentional_stop:
+            # Le ultime righe della console (rapporto di crash, /stop) devono essere già lette. Fuori dal lucchetto, che
             # serve anche al lettore
             reader.join(timeout=3)
 
@@ -2073,9 +2138,10 @@ class ServerManager:
                 # prima qui si riscriveva STOPPED e il riavvio si annullava
                 return
             # Minecraft esce con 0 anche dopo un crash durante il gioco (scrive il rapporto e si chiude da solo): prima
-            # valeva come arresto normale, senza notifica né riavvio automatico. Se è stato chiesto lo stop non è un crash
-            crashed = self._mc_crash_seen and not self._mc_stop_asked
-            if self.intentional_stop or (exit_code == 0 and not crashed):
+            # valeva come arresto normale, senza notifica né riavvio automatico. Se è stato chiesto lo stop non è un crash,
+            # nemmeno con un codice diverso da 0 (una mod che dà errore in chiusura): il server spento con /stop si
+            # riaccendeva da solo
+            if self.intentional_stop or self._mc_stop_asked or (exit_code == 0 and not self._mc_crash_seen):
                 self.state = "STOPPED"
                 self.add_log(f"[Pannello] Server arrestato (Codice di uscita: {exit_code}).")
                 return
@@ -2148,15 +2214,18 @@ class ServerManager:
             self.add_log("[Pannello] Il riavvio automatico su crash è disattivato.")
 
     def _crash_auto_restart_worker(self):
-        self.crash_countdown = self.crash_retry_delay
-        while self.crash_countdown > 0:
-            if self.state != "CRASHED":
-                return
+        for left in range(int(self.crash_retry_delay), 0, -1):
+            with self.lock:
+                if self.state != "CRASHED" or not self.auto_restart_on_crash:
+                    self.crash_countdown = 0
+                    return
+                self.crash_countdown = left
             time.sleep(1)
-            self.crash_countdown -= 1
-        
+
         with self.lock:
-            if self.state == "CRASHED" and not self.auto_restart_paused:
+            self.crash_countdown = 0
+            # Riavvio automatico disattivato durante il conto alla rovescia: prima il server si riaccendeva lo stesso
+            if self.state == "CRASHED" and self.auto_restart_on_crash and not self.auto_restart_paused:
                 self.add_log("[Pannello] Esecuzione riavvio automatico di emergenza...")
                 self.start_server()
 
@@ -2186,8 +2255,14 @@ class ServerManager:
         giro non deve fermare il ciclo: prima un solo errore lo spegneva fino al riavvio del programma, senza avvisi."""
         state = {"query_counter": 0}
         last_error = ""
+        last_tick = time.monotonic()
         while self.running:
-            time.sleep(1)
+            # Il lavoro di un giro (jcmd può metterci più di un secondo) si toglie dall'attesa e i secondi si contano
+            # dall'orologio: prima ogni giro valeva 1 secondo e il riavvio "ogni 4 ore" arrivava molto più tardi
+            time.sleep(min(1.0, max(0.5, last_tick + 1 - time.monotonic())))
+            elapsed = int(time.monotonic() - last_tick + 0.05)
+            last_tick += elapsed
+            state["elapsed"] = min(elapsed, MAX_TICK_SECONDS)
             try:
                 self._ticker_step(state)
                 last_error = ""
@@ -2203,29 +2278,17 @@ class ServerManager:
     def _ticker_step(self, state: Dict[str, int]):
         with self.lock:
             if self.state == "ONLINE" and self.scheduled_enabled:
-                self.scheduled_remaining_seconds -= 1
-                rem = self.scheduled_remaining_seconds
+                before = self.scheduled_remaining_seconds
+                rem = self.scheduled_remaining_seconds = before - state.get("elapsed", 1)
                 
-                if self.config.get("chat_warnings_enabled", True):
-                    if rem == 900 and "w15m" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w15m")
-                        self.send_command("say §e[Server] Riavvio programmato per ottimizzare le risorse del PC tra 15 minuti!")
-                    elif rem == 600 and "w10m" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w10m")
-                        self.send_command("say §e[Server] Riavvio programmato tra 10 minuti!")
-                    elif rem == 300 and "w5m" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w5m")
-                        self.send_command("say §6[Server] ATTENZIONE: Riavvio programmato tra 5 minuti!")
-                    elif rem == 120 and "w2m" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w2m")
-                        self.send_command("say §c[Server] ATTENZIONE: Riavvio programmato tra 2 minuti! Mettetevi al sicuro!")
-                    elif rem == 60 and "w1m" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w1m")
-                        self.send_command("say §c[Server] Riavvio tra 60 secondi! Salvataggio mondo imminente!")
-                    elif rem == 30 and "w30s" not in self.warning_sent_flags:
-                        self.warning_sent_flags.add("w30s")
-                        self.send_command("say §c[Server] Riavvio tra 30 secondi...")
-                    elif rem in (10, 5, 4, 3, 2, 1):
+                if self.config.get("chat_warnings_enabled", True) and rem > 0:
+                    # Soglia superata in questo giro: un giro può valere più di un secondo
+                    crossed = [f for f, sec in RESTART_WARNING_SECONDS.items()
+                               if rem <= sec < before and f not in self.warning_sent_flags]
+                    if crossed:
+                        self.warning_sent_flags.update(crossed)
+                        self.send_command(RESTART_WARNING_TEXTS[crossed[-1]])
+                    elif any(rem <= sec < before for sec in (10, 5, 4, 3, 2, 1)):
                         self.send_command(f"say §c[Server] Riavvio tra {rem}...")
 
                 if rem <= 0:
@@ -2465,6 +2528,8 @@ class ServerManager:
                             self.start_time = existing.create_time()
                         except Exception:
                             pass
+                if self.state == "ONLINE":
+                    self._start_pending_pvp()
 
                 online_cnt = res.get("players_online", 0)
                 sample = res.get("players_sample", [])
@@ -2500,6 +2565,10 @@ class ServerManager:
     _last_disk_check_time = 0.0
     _cached_heap_tuple = None
     _cached_heap_time = 0.0
+    # jcmd GC.heap_info: "total 4194304K, used ..." fino a Java 23, "total reserved ...K, committed ...K, used ...K" da
+    # Java 24 (committed è il total di prima); con ZGC "used 100M, capacity 200M, max capacity ..."
+    _RE_HEAP_K = re.compile(r'total\s+(?:reserved\s+\d+K,\s+committed\s+)?(\d+)K,\s+used\s+(\d+)K', re.IGNORECASE)
+    _RE_HEAP_ZGC = re.compile(r'used\s+(\d+)M,\s+capacity\s+(\d+)M', re.IGNORECASE)
 
     def _find_jcmd(self, pid: int) -> Optional[str]:
         """jcmd della stessa Java che fa girare il server (deve combaciare con la sua versione);
@@ -2556,10 +2625,11 @@ class ServerManager:
                 creationflags=NO_WINDOW
             )
             if p.returncode == 0 and p.stdout:
-                m = re.search(r'total\s+(\d+)K,\s+used\s+(\d+)K', p.stdout, re.IGNORECASE)
-                if m:
-                    tot_k = int(m.group(1))
-                    used_k = int(m.group(2))
+                m = self._RE_HEAP_K.search(p.stdout)
+                z = None if m else self._RE_HEAP_ZGC.search(p.stdout)
+                if m or z:
+                    tot_k = int(m.group(1)) if m else int(z.group(2)) * 1024
+                    used_k = int(m.group(2)) if m else int(z.group(1)) * 1024
                     used_gb = round(used_k / (1024**2), 2)
                     tot_gb = round(tot_k / (1024**2), 2)
                     self._cached_heap_tuple = (used_gb, tot_gb)
@@ -2615,11 +2685,11 @@ class ServerManager:
                 text = " ".join(self.get_launch_command())
             except Exception:
                 text = ""
-        m = re.search(r'-Xmx(\d+)([GgMm])', text)
-        if not m:
+        found = re.findall(r'-Xmx(\d+)([GgMm])', text)
+        if not found:
             return None
-        val = float(m.group(1))
-        return val if m.group(2) in "Gg" else round(val / 1024, 1)
+        num, unit = found[-1]   # con più -Xmx Java usa l'ultimo
+        return float(num) if unit in "Gg" else round(float(num) / 1024, 1)
 
     def get_configured_max_ram_gb(self) -> float:
         # Riletto ogni pochi secondi: prima restava in memoria per sempre e non seguiva le modifiche della RAM
@@ -3222,7 +3292,15 @@ class ServerManager:
         java, parts = s[:end], s[end:].split(" ")
         rest = [p for p in parts if p and not p.startswith(("-Xmx", "-Xms")) and p not in self.AIKAR_FLAGS]
         mem = [f"-Xms{ram_gb}G", f"-Xmx{ram_gb}G"]
-        return indent + lead + " ".join([java] + mem + (self.AIKAR_FLAGS if use_aikar else []) + rest)
+        aikar = self.AIKAR_FLAGS if use_aikar else []
+        # Con una variabile (%OPTS%, $OPTS) che può contenere un altro -Xmx la RAM scelta va dopo: Java usa l'ultimo.
+        # Prima restava quella della variabile e il pannello diceva che la nuova era attiva
+        main = next((i for i, p in enumerate(rest) if p == "-jar"), None)
+        if main is None:
+            main = next((i for i, p in enumerate(rest) if p.startswith("@") or p in ("-cp", "-classpath", "--class-path")), 0)
+        if any(c in p for p in rest[:main] for c in ("%", "$", "-Xm")):
+            return indent + lead + " ".join([java] + aikar + rest[:main] + mem + rest[main:])
+        return indent + lead + " ".join([java] + mem + aikar + rest)
 
     def save_jvm_tuning(self, ram_gb: int, use_aikar: bool) -> Dict[str, Any]:
         s_dir = self.config.get("server_dir", "")
@@ -3239,37 +3317,45 @@ class ServerManager:
                 jvm_path = os.path.join(s_dir, "user_jvm_args.txt")
                 header = "# Configurazione JVM & RAM generata da Voxarium"
                 # Le altre opzioni scritte nel file (es. -Dfml...) e i commenti restano: prima il file si riscriveva da capo
-                kept = []
+                kept, jvm_enc = [], "utf-8"
                 if os.path.isfile(jvm_path):
-                    with open(jvm_path, "r", encoding="utf-8", errors="ignore") as f:
-                        for l in f.read().splitlines():
-                            if not l.strip() or l.strip().startswith("#"):
-                                if l.strip() != header:
-                                    kept.append(l)
-                                continue
-                            opts = [o for o in l.split() if not o.startswith(("-Xmx", "-Xms")) and o not in self.AIKAR_FLAGS]
-                            if opts:
-                                kept.append(" ".join(opts))
+                    jvm_text, jvm_enc = read_script_text(jvm_path)
+                    for l in jvm_text.splitlines():
+                        if not l.strip() or l.strip().startswith("#"):
+                            if l.strip() != header:
+                                kept.append(l)
+                            continue
+                        opts = [o for o in l.split() if not o.startswith(("-Xmx", "-Xms")) and o not in self.AIKAR_FLAGS]
+                        if opts:
+                            kept.append(" ".join(opts))
                 lines = [header, f"-Xms{ram_gb}G", f"-Xmx{ram_gb}G"]
                 if use_aikar:
                     lines.extend(self.AIKAR_FLAGS)
-                write_text_atomic(jvm_path, "\n".join(lines + kept) + "\n")
+                write_text_atomic(jvm_path, "\n".join(lines + kept) + "\n", encoding=jvm_enc)
                 written = "user_jvm_args.txt"
             else:
                 # Vanilla, Paper, Fabric...: la RAM è nella riga java di run.bat (o nel comando salvato)
                 bat = self._find_run_bat()
                 if bat:
+                    with open(bat, "rb") as f:
+                        bat_before = f.read()
                     bat_text, bat_enc = read_script_text(bat)
                     bat_lines = bat_text.splitlines()
                     changed = False
-                    for i, l in enumerate(bat_lines):
+                    for l, first, last in self._script_lines(bat_text, not bat.lower().endswith(".sh")):
                         if is_java_line(l):
-                            bat_lines[i] = self._rewrite_java_line(l, ram_gb, use_aikar)
+                            # Un comando su più righe diventa una riga sola: il vecchio -Xmx può stare in una qualsiasi
+                            bat_lines[first:last + 1] = [self._rewrite_java_line(l, ram_gb, use_aikar)]
                             changed = True
                             break
                     if changed:
                         # Stessa codifica di prima: le lettere accentate del file restano com'erano
                         write_text_atomic(bat, "\n".join(bat_lines) + "\n", encoding=bat_enc)
+                        if self._read_xmx_gb() not in (None, ram_gb):
+                            # -Xmx e -jar nella stessa variabile: vince il valore della variabile, e con -Xms più
+                            # grande Java non parte nemmeno. Il file torna com'era e si dice dove cambiarlo
+                            write_bytes_atomic(bat, bat_before)
+                            return {"status": "error", "message": RAM_IN_VARIABLE_MSG}
                         written = os.path.basename(bat)
                 cmd = (self.config.get("server_command") or "").strip()
                 if is_java_line(cmd):

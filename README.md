@@ -14,10 +14,10 @@ Choose the version for your system:
 <!-- download:start -->
 | | **Windows 10 / 11** | **Linux** (Ubuntu / Debian) |
 |---|---|---|
-| **Download** | [⬇ Setup_Voxarium.exe](https://github.com/QMon31/Voxarium/releases/latest/download/Setup_Voxarium.exe) | [⬇ voxarium-linux.tar.gz](https://github.com/QMon31/Voxarium/releases/download/linux-v4.24.2-b123/voxarium-linux.tar.gz) |
-| **Version** | always the latest | v4.24.2 (Build 123) |
+| **Download** | [⬇ Setup_Voxarium.exe](https://github.com/QMon31/Voxarium/releases/latest/download/Setup_Voxarium.exe) | [⬇ voxarium-linux.tar.gz](https://github.com/QMon31/Voxarium/releases/download/linux-v4.24.3-b124/voxarium-linux.tar.gz) |
+| **Version** | always the latest | v4.24.3 (Build 124) |
 | **Install** | open the file and follow the steps | `tar xzf voxarium-linux.tar.gz` then `sh voxarium/install.sh` (as your normal user) |
-| **Release notes** | [Windows release](https://github.com/QMon31/Voxarium/releases/latest) | [Linux release](https://github.com/QMon31/Voxarium/releases/tag/linux-v4.24.2-b123) |
+| **Release notes** | [Windows release](https://github.com/QMon31/Voxarium/releases/latest) | [Linux release](https://github.com/QMon31/Voxarium/releases/tag/linux-v4.24.3-b124) |
 
 Both versions have the same control panel, work with the same Android app and update themselves from the panel.
 <!-- download:end -->

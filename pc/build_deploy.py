@@ -92,8 +92,7 @@ FILES_TO_SYNC = [
     "publish_release.py",
     "publish_linux_release.py",
     "publish_source.py",
-    "publish_winget.py",
-    "make_winget_manifest.py",
+    "detached_start.py",
     "voxarium_icon.py",
     "release_about.md",
     "build_deploy.py",
@@ -125,8 +124,8 @@ FILES_TO_SYNC = [
 # File che servono solo a sviluppare: vanno nelle copie del progetto, non nella cartella installata del programma
 DEV_ONLY_FILES = {"PROJECT_CONTEXT.md", "Launcher.cs", "Installer.cs", "InstallerI18n.cs", "create_package.py",
                   "create_linux_package.py", "requirements.txt", "requirements-lock.txt", "build_runtime.py",
-                  "publish_release.py", "publish_linux_release.py", "publish_source.py", "publish_winget.py",
-                  "make_winget_manifest.py", "voxarium_icon.py", "release_about.md", "build_deploy.py",
+                  "publish_release.py", "publish_linux_release.py", "publish_source.py",
+                  "detached_start.py", "voxarium_icon.py", "release_about.md", "build_deploy.py",
                   "BUGFIX_PER_CHAT_PC.md", os.path.join("linux", "install.sh"), os.path.join("linux", "voxarium.service")}
 
 # config.json e instances.json (PIN, push_secret, elenco server) non sono in FILES_TO_SYNC: l'unica copia valida è

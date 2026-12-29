@@ -1978,7 +1978,7 @@ class InstallerReportsLockedFilesTest(unittest.TestCase):
     def test_second_extract_failure_is_recorded_and_shown(self):
         with open(os.path.join(ROOT, "Installer.cs"), encoding="utf-8") as f:
             src = f.read()
-        fallback = src[src.index("string oldTemp = fullPath"):src.index("count++;", src.index("string oldTemp = fullPath"))]
+        fallback = src[src.index("string oldTemp = fullPath"):src.index("report(70,", src.index("string oldTemp = fullPath"))]
         self.assertIn("notUpdated.Add(entry.FullName)", fallback)
         self.assertNotRegex(fallback, r"catch\s*\{\s*\}")
         done = src[src.index("bw.RunWorkerCompleted"):]
@@ -2165,7 +2165,7 @@ class Point1BugfixesTest(unittest.TestCase):
         import file_manager
         with open(os.path.join(ROOT, "routes", "files.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn('async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = ""):', src)
+        self.assertIn('async def api_files_upload(request: Request, filename: str, path: str = "", subpath: str = "",', src)
         self.assertIn('target_rel = path or subpath or ""', src)
 
         # Verifica reale dell'upload in sottocartella con path e subpath
@@ -2201,6 +2201,8 @@ class Point1BugfixesTest(unittest.TestCase):
             "get_server_dir_path": lambda: d,
             "file_manager": file_manager,
             "save_upload": _save,
+            "Optional": Optional,
+            "_refuse_if_server_switched": lambda i: None,
         }
         exec(compile(ast.Module(body=[node], type_ignores=[]), "routes/files.py", "exec"), ns)
         fn = ns["api_files_upload"]
@@ -2358,7 +2360,7 @@ class Point1BugfixesTest(unittest.TestCase):
 
     def test_rcon_password_preserved_with_crlf_and_backslashes(self):
         import re
-        from platform_utils import write_text_atomic
+        from platform_utils import encode_like, read_text_keep_encoding, write_bytes_atomic
         with open(os.path.join(ROOT, "routes", "properties_metrics.py"), encoding="utf-8") as f:
             src = f.read()
 
@@ -2385,7 +2387,9 @@ class Point1BugfixesTest(unittest.TestCase):
             "manager": fake_mgr,
             "_validate_raw_server_port": lambda raw: None,
             "_refuse_if_server_switched": lambda i: None,
-            "write_text_atomic": write_text_atomic,
+            "write_bytes_atomic": write_bytes_atomic,
+            "encode_like": encode_like,
+            "_read_props_text": lambda p: read_text_keep_encoding(p)[0],
             "request_minecraft_port_sync": lambda: None,
             "minecraft_port_error": lambda p: None,
         }

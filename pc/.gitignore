@@ -25,7 +25,6 @@ runtime/
 *.log
 crash_log.txt
 *.tmp
-temp_test.dll
 
 # File compilati e archivi (si rigenerano con build_deploy.py; gli installer vanno nel repository pubblico delle release)
 bin/
@@ -46,12 +45,6 @@ bin/
 Thumbs.db
 Desktop.ini
 desktop.ini
-
-# Servizio indirizzi fissi (Cloudflare Worker): dipendenze e file locali di wrangler
-provisioning_worker/node_modules/
-provisioning_worker/.wrangler/
-provisioning_worker/.dev.vars
-
 
 # File di lavoro della skill di design
 .taste-skill/

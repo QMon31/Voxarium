@@ -2364,7 +2364,7 @@ body.modal-open {
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .commands-search-box:focus-within {
-  border-color: var(--primary);
+  border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(74, 138, 214, 0.2);
 }
 .commands-search-box svg {
@@ -2463,8 +2463,8 @@ body.modal-open {
   color: var(--text-main);
 }
 .cmd-cat-btn.active {
-  background: var(--primary);
-  border-color: var(--primary);
+  background: var(--accent);
+  border-color: var(--accent);
   color: #fff;
   box-shadow: 0 2px 8px rgba(74, 138, 214, 0.3);
 }
@@ -2610,7 +2610,7 @@ body.modal-open {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .cmd-form-input:focus, .cmd-form-select:focus {
-  border-color: var(--primary);
+  border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(74, 138, 214, 0.25);
 }
 .cmd-form-select option {
@@ -3551,7 +3551,7 @@ body.modal-open {
   border: 1px solid #d9a441;
   color: #e3b35a;
   padding: 12px 18px;
-  border-radius: var(--radius);
+  border-radius: var(--radius-card);
   margin-bottom: 16px;
   display: flex;
   align-items: center;

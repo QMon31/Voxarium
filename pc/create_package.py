@@ -32,8 +32,6 @@ root_files = [
     "minecraft.ico",
     "voxarium.ico",
     "minecraft_block.png",
-    "Avvia_Pannello_Minecraft.bat",
-    "Arresta_Pannello_Minecraft.bat",
 ]
 
 # Il .pyc funziona solo con la stessa versione di Python che lo ha creato: deve essere quella del runtime incluso

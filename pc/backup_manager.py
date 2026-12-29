@@ -13,26 +13,12 @@ import zipfile
 import threading
 import ctypes
 import stat
-import sys
 import json
 import re
 from datetime import datetime
 from typing import Optional, Dict, Any, Callable, List
 
-FILE_ATTRIBUTE_NORMAL = 0x80
-
-def _make_writable(path: str):
-    """Ensures destination file is writable and not blocked by Hidden/System/ReadOnly attributes."""
-    if os.path.exists(path):
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            if os.name == "nt":
-                attrs = ctypes.windll.kernel32.GetFileAttributesW(path)
-                ctypes.windll.kernel32.SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL)
-                return attrs
-        except Exception:
-            pass
-    return None
+from platform_utils import UNZIP_STAGING_DIR, make_writable as _make_writable, remove_tree as _remove_tree
 
 DISK_FULL_MSG = ("Spazio insufficiente sul Desktop per il backup: libera spazio e riprova. L'ultimo backup "
                  "è rimasto com'era.")
@@ -62,6 +48,7 @@ RESTORE_FAILED_PARTIAL_MSG = ("Ripristino non riuscito: {0} file non ripristinat
 RESTORE_NO_SAFETY_MSG = ("Ripristino non avviato: non si riesce a creare la cartella {0}, che serve a conservare il mondo di "
                          "adesso. Il mondo non è stato toccato.")
 LINK_UNREACHABLE_MSG = "cartella collegata non raggiungibile"
+CLOUD_UNREACHABLE_MSG = "cartella di Google Drive non raggiungibile"
 
 
 class RestoreSpaceError(Exception):
@@ -89,17 +76,6 @@ def _tree_size(path: str) -> int:
             except OSError:
                 pass
     return total
-
-
-def _remove_tree(path: str):
-    """Cancella una cartella anche con file in sola lettura (Windows)."""
-    def _retry(fn, p, *_):
-        _make_writable(p)
-        fn(p)
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_retry)
-    else:
-        shutil.rmtree(path, onerror=_retry)
 
 
 def _retry_locked(fn, tries: int = 4, delay: float = 0.25):
@@ -167,7 +143,7 @@ def _remove_empty_dirs(path: str):
 
 
 BACKUP_INFO_NAME = "__backup_info.json"
-BACKUP_IGNORED_DIRS = {"backups", ".git", "crash-reports", ".cache"}
+BACKUP_IGNORED_DIRS = {"backups", ".git", "crash-reports", ".cache", UNZIP_STAGING_DIR}
 BACKUP_IGNORED_FILES = {"desktop.ini", "thumbs.db", ".ds_store", "session.lock", "backup_server_mc.zip"}
 # Nome dell'unico backup delle versioni fino alla 4.20.2, uguale per tutti i server
 LEGACY_BACKUP_FILENAME = "Backup_Server_Mc.zip"
@@ -798,6 +774,9 @@ class BackupManager:
                     cloud_synced = True
                 except Exception as ce:
                     cloud_err = str(ce)
+            elif getattr(self, "copy_to_cloud", False) and self.cloud_sync_dir:
+                # Drive scollegato durante il backup: prima risultava completato senza dire che la copia mancava
+                cloud_err = CLOUD_UNREACHABLE_MSG
 
             with self.lock:
                 self.progress["percent"] = 100
@@ -896,11 +875,8 @@ class BackupManager:
         # Solo le copie precedenti si possono togliere se manca spazio: l'ultimo backup resta finché il nuovo non è
         # completo, quindi il suo spazio non conta come libero (prima la stima diceva "ci sta" contando anche quello)
         old_desktop = sum(self._size(p) for p in self._own_old_copies(self.target_path))
-        old_cloud = 0
-        if cloud_ok:
-            old = self._cloud_target()
-            old_cloud = os.path.getsize(old) if os.path.isfile(old) else 0
         desk_free = self._free_bytes(self.desktop_dir)
+        # Anche su Drive la copia vecchia resta finché la nuova non è completa (_copy_to_cloud): non conta come spazio libero
         cloud_free = self._free_bytes(cloud_dir) if cloud_ok else None
         return {
             "status": "success",
@@ -911,8 +887,8 @@ class BackupManager:
             "desktop_fits": desk_free is None or desk_free + old_desktop > total_bytes,
             "cloud_configured": bool(cloud_dir),
             "cloud_available": cloud_ok,
-            "cloud_free_gb": round((cloud_free + old_cloud) / (1024 ** 3), 1) if cloud_free is not None else None,
-            "cloud_fits": cloud_free is None or cloud_free + old_cloud > total_bytes,
+            "cloud_free_gb": round(cloud_free / (1024 ** 3), 1) if cloud_free is not None else None,
+            "cloud_fits": cloud_free is None or cloud_free > total_bytes,
             "cloud_check": self.cloud_backup_check(),
         }
 

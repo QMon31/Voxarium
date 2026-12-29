@@ -484,7 +484,10 @@ def search_modrinth(
         elif project_type and project_type.lower() not in ["all", "tutti"]:
             facets.append([f"project_type:{project_type}"])
         if loader and loader.lower() not in ["all", "tutti"]:
-            wanted = get_loader_filters(loader, mc_version=version) if loader.lower() == "neoforge" else [loader.lower()]
+            # Stesse regole dell'installazione (Quilt accetta le mod Fabric, Paper i plugin Spigot/Bukkit). Non al
+            # contrario: una mod solo per Quilt non parte su Fabric, un plugin solo per Paper non parte su Spigot
+            wanted = ([loader.lower()] if loader.lower() in ("fabric", "spigot", "bukkit")
+                      else get_loader_filters(loader, mc_version=version))
             facets.append([f"categories:{x}" for x in wanted])
         if version and version.lower() not in ["all", "tutte"]:
             facets.append([f"versions:{version.strip()}"])

@@ -8,13 +8,14 @@ import re
 import socket
 import urllib.request
 import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 import threading
 import time
 from typing import Optional, Dict, Any
 
 class UPnPManager:
-    def __init__(self, config_path: Optional[str] = None):
+    def __init__(self):
         self.control_url: Optional[str] = None
         self.service_type: Optional[str] = None
         self.router_ip: Optional[str] = None
@@ -29,7 +30,6 @@ class UPnPManager:
         self.mc_external_port: Optional[int] = None
         self.last_discovery_time: float = 0
         self.lock = threading.RLock()
-        self.config_path = config_path
 
     def _get_local_ip_for_target(self, target_ip: str = "8.8.8.8") -> str:
         """Determines the local LAN IP of this machine."""
@@ -130,7 +130,7 @@ class UPnPManager:
                                     self.control_url = f"{scheme}://{host_part}{cUrl}"
 
                                 self.service_type = sType
-                                self.router_ip = loc.split("://", 1)[1].split(":")[0]
+                                self.router_ip = urllib.parse.urlsplit(loc).hostname
                                 self.last_discovery_time = time.time()
                                 self.last_error = None
                                 print(f"[UPnP] Gateway rilevato: {self.router_ip} ({self.service_type}) -> {self.control_url}")
@@ -330,23 +330,11 @@ class UPnPManager:
                 self.close_port(old_ext)
                 self.mc_external_port = None
             self.mc_internal_port = port
-            if self.mc_external_port is None:
-                self.is_mapped = False
+            # Il router ha perso la mappatura (riavvio) o non la concede più: prima il pannello diceva ancora "aperta".
+            # mc_external_port resta: al prossimo tentativo si riprova per prima la stessa porta
+            self.mapped_ports.discard(old_ext)
+            self.is_mapped = False
             return res
-
-    def ensure_port_open(self, port: int) -> Dict[str, Any]:
-        """Ensures that the given port is opened via UPnP, discovering gateway if needed."""
-        with self.lock:
-            if self.mc_internal_port == port and self.mc_external_port in self.mapped_ports and self.external_ip:
-                return {
-                    "success": True,
-                    "external_ip": self.external_ip,
-                    "port": port,
-                    "external_port": self.mc_external_port,
-                    "display_address": f"{self.external_ip}:{self.mc_external_port}",
-                    "message": "Porta già aperta su UPnP."
-                }
-            return self.open_minecraft_port(port)
 
     def get_status(self, port: Optional[int] = None) -> Dict[str, Any]:
         """Stato della porta di Minecraft sul router (port = porta del server)."""
